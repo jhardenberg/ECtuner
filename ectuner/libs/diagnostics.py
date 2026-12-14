@@ -24,10 +24,12 @@ import pandas as pd
 import numpy as np
 import matplotlib.pyplot as plt
 from matplotlib.lines import Line2D
+import matplotlib.ticker as mticker
 import cartopy.crs as ccrs
 import xarray as xr
 from pathlib import Path
 from typing import Dict, Any, List
+
 from .utils import normalize_metric, regrid_to_regular_smm_safe
 from .metrics import (get_realized_model_map, load_reference_map, compute_bias_map, bias_metrics,
                       area_weights, zonal_mean, pattern_correlation, drift_from_reference, validation_table)
@@ -321,6 +323,98 @@ def plot_parameter_heatmap(diag_data: Dict[str, Any], output_path: str = None) -
     plt.tight_layout()
     _handle_show_or_save(output_path)
 
+def plot_parameter_heatmap_paper(diag_data: Dict[str, Any], runs: List[str] = None, kappa: float = 0.5,
+                           eps: float = 0.1, mark_bounds: bool = True, show_alpha: bool = False,
+                           output_path: str = None) -> None:
+    """
+    Heatmap of the relative change of each parameter from its default value, in %.
+
+    Rows are grouped by tuning strategy (alpha) and ordered by tag within each group,
+    so each branch reads from top to bottom; a horizontal line separates the groups.
+
+    Args:
+        diag_data: Dictionary from `load_diagnostic_yamls`.
+        runs: Optional list of tags to show (e.g. to skip the seed files). Default: all.
+        kappa: Maximum relative change allowed by the optimizer (colour scale is ±kappa).
+        mark_bounds: If True, outline the cells within 1% of the allowed range from a bound
+            (same tolerance used for N_b).
+        show_alpha: If True, write the alpha value in the group labels.
+        output_path: Optional file path to save the plot.
+    """
+    if not diag_data:
+        return
+    runs = runs if runs is not None else list(diag_data)
+
+    # Relative change of each parameter, one row per run
+    rows, alphas = {}, {}
+    for tag in runs:
+        data = diag_data[tag]
+        alphas[tag] = data.get('metrics', {}).get('alpha', np.nan)
+        rows[tag] = {p['name']: (float(p['new_value']) - float(p['ref_value'])) / float(p['ref_value'])
+                     for p in data['parameters'] if float(p['ref_value']) != 0}
+    df = pd.DataFrame(rows).T
+
+    # Group by alpha, sort by tag inside each group
+    groups = {}
+    for tag in sorted(df.index):
+        groups.setdefault(alphas[tag], []).append(tag)
+    group_alphas = sorted(groups, key=lambda a: (np.isnan(a), a))
+    order = [tag for a in group_alphas for tag in groups[a]]
+    df = df.loc[order]
+
+    parent = {}
+    for a in group_alphas:
+        for k, tag in enumerate(groups[a]):
+            parent[tag] = groups[a][k - 1] if k > 0 else None
+
+    fig, ax = plt.subplots(figsize=(max(12, len(df.columns) * 0.8), max(4, len(df) * 0.45)))
+    im = ax.imshow(df.values * 100, aspect='auto', cmap='RdBu_r', vmin=-kappa * 100, vmax=kappa * 100)
+
+    ax.set_xticks(np.arange(len(df.columns)))
+    ax.set_xticklabels(df.columns, rotation=45, ha='right')
+    ax.set_yticks(np.arange(len(df.index)))
+    ax.set_yticklabels(df.index)
+
+    # Values as integer percentages ("+50", "−31", "0")
+    for i in range(len(df.index)):
+        for j in range(len(df.columns)):
+            val = df.iloc[i, j]
+            if np.isnan(val):
+                continue
+            pct = int(round(val * 100))
+            txt = '0' if pct == 0 else f'{pct:+d}'.replace('-', '\u2212')
+            color = 'white' if abs(val) > kappa / 2 else 'black'
+            ax.text(j, i, txt, ha='center', va='center', color=color, fontsize=8)
+            if not mark_bounds:
+                continue
+            # Region allowed at this iteration, in relative units: |Δr| <= eps*(1 + r_parent), |r| <= kappa
+            r_par = 0.0 if parent[df.index[i]] is None else df.loc[parent[df.index[i]]].iloc[j]
+            hi = min(r_par + eps * (1 + r_par), kappa)
+            lo = max(r_par - eps * (1 + r_par), -kappa)
+            tol = 0.01 * (hi - lo)
+            if val >= hi - tol or val <= lo + tol:
+                ax.add_patch(plt.Rectangle((j - 0.5, i - 0.5), 1, 1, fill=False, edgecolor='0.2', lw=1.2))
+
+    # Separator lines and strategy labels on the right
+    start = 0
+    for k, a in enumerate(group_alphas):
+        n = len(groups[a])
+        if k > 0:
+            ax.axhline(start - 0.5, color='black', lw=1.5)
+        label = tuning_label(a, show_alpha) if not np.isnan(a) else 'Other'
+        ax.text(len(df.columns) - 0.5 + 0.15, start + (n - 1) / 2, label, rotation=270,
+                ha='left', va='center', fontsize=10, color=tuning_color(a, k), fontweight='bold')
+        start += n
+
+    cbar = plt.colorbar(im, ax=ax, pad=0.04)
+    cbar.set_label('Change from default value [%]')
+    ticks = np.linspace(-kappa * 100, kappa * 100, 5)
+    cbar.set_ticks(ticks)
+    cbar.set_ticklabels([('0' if t == 0 else f'{t:+.0f}').replace('-', '\u2212') for t in ticks])
+
+    plt.tight_layout()
+    _handle_show_or_save(output_path)
+
 # ==============================================================================
 # SPATIAL DIAGNOSTICS & PARETO FRONTS
 # ==============================================================================
@@ -596,96 +690,115 @@ def _strategy_handles(alphas, show_alpha=False):
             for i, a in enumerate(alphas)]
 
 
-def plot_validation_scatter(tab: Dict[str, pd.DataFrame], variables: List[str] = None, quantity: str = 'bias',
+def plot_validation_scatter(tab: Dict[str, pd.DataFrame], variables: List[str] = None, quantity='bias',
                             runs: List[str] = None, show_alpha: bool = False, connect: bool = False,
-                            parent_label: str = None, output_path: str = None) -> None:
+                            parent_label: str = None, panel_labels: bool = None, output_path: str = None) -> None:
     """
-    1:1 comparison between emulator prediction and realized model, one panel per variable.
+    1:1 comparison between emulator prediction and realized model.
 
-    Colour = tuning strategy; the number inside each circle = iteration. With ``connect`` the
-    successive iterations of a branch are joined by a thin line (off by default).
-    Shape and colour both identify the strategy. With 'dbias'/'dcost' the quadrants where the
-    predicted change has the wrong sign are shaded. The legend (strategies, parent, 1:1) is placed once, below the panels.
+    One column per variable and one row per quantity: ``quantity=['bias', 'cost']`` gives the
+    global-mean bias in the top row and the spatial error in the bottom row. Shape and colour
+    identify the strategy, the number inside each marker is the iteration. With ``connect`` the
+    iterations of a branch are joined by a thin line starting from the parent star. With
+    'dbias'/'dcost' the quadrants where the predicted change has the wrong sign are shaded.
+    The legend is placed once, below the panels.
 
     Args:
         tab: Output of ``validation_table`` (dict variable -> DataFrame).
-        variables: Variables to plot (default: all keys of ``tab``).
-        quantity: 'bias' (global-mean bias), 'cost' (MAE / RMSE), or 'dbias' / 'dcost' (change
-            with respect to the parent: predicted vs realized change).
+        variables: Variables to plot, one per column (default: all keys of ``tab``).
+        quantity: One quantity or a list of them, one per row: 'bias' (global-mean bias),
+            'cost' (MAE / RMSE), 'dbias' / 'dcost' (change with respect to the parent).
         runs: Run tags to include (default: all rows of the table).
         show_alpha: Add the alpha value to the strategy names.
-        connect: Join the iterations of each branch with a thin line.
+        connect: Join the iterations of each branch with a thin line (from the parent star).
         parent_label: Legend label for the parent star (default 'Parent (<tag>)').
+        panel_labels: Write (a), (b), ... (default: when there is more than one panel).
         output_path: Optional file path to save the figure.
     """
     variables = variables or list(tab)
-    is_change = quantity.startswith('d')
-    base = quantity[1:] if is_change else quantity
-    qname = {'bias': 'global-mean bias', 'cost': 'spatial error'}[base]
-    qname = f'Change of {qname}' if is_change else qname[0].upper() + qname[1:]
+    quantities = [quantity] if isinstance(quantity, str) else list(quantity)
+    nrow, ncol = len(quantities), len(variables)
+    if panel_labels is None:
+        panel_labels = nrow * ncol > 1
 
-    fig, axes = plt.subplots(1, len(variables), figsize=(5.2 * len(variables), 5.6), squeeze=False)
-    star_label = None
-    for ax, v in zip(axes[0], variables):
-        t = tab[v] if runs is None else tab[v].loc[runs]
-        t = t.copy()
-        if 'iteration' not in t:
-            t['iteration'] = 1
-        x, y = t[f'{quantity}_pred'], t[f'{quantity}_real']
-        alphas = list(dict.fromkeys(t['alpha'])) if 'alpha' in t else [None]
+    fig, axes = plt.subplots(nrow, ncol, figsize=(5.2 * ncol, 5.0 * nrow + 0.6), squeeze=False)
+    star_label, any_change, alphas = None, False, [None]
+    for r, q in enumerate(quantities):
+        is_change = q.startswith('d')
+        any_change |= is_change
+        base = q[1:] if is_change else q
+        qname = {'bias': 'global-mean bias', 'cost': 'spatial error'}[base]
+        qname = f'Change of {qname}' if is_change else qname[0].upper() + qname[1:]
 
-        for i, a in enumerate(alphas):
-            g = t if a is None else t[t['alpha'] == a]
-            g = g.sort_values('iteration')
-            col = tuning_color(a, i)
-            if connect and len(g) > 1:
-                ax.plot(g[f'{quantity}_pred'], g[f'{quantity}_real'], color=col, lw=1, alpha=0.5, zorder=3)
-            ax.scatter(g[f'{quantity}_pred'], g[f'{quantity}_real'], s=190, color=col, edgecolors='black',
-                       marker=tuning_marker(a, i),
-                       linewidths=0.8, zorder=5)
-            for tag, r in g.iterrows():
-                ax.annotate(str(int(r['iteration'])), (r[f'{quantity}_pred'], r[f'{quantity}_real']),
-                            ha='center', va='center', fontsize=7.5, fontweight='bold', color='white', zorder=6)
+        for c, v in enumerate(variables):
+            ax = axes[r, c]
+            t = (tab[v] if runs is None else tab[v].loc[runs]).copy()
+            if 'iteration' not in t:
+                t['iteration'] = 1
+            x, y = t[f'{q}_pred'], t[f'{q}_real']
+            alphas = list(dict.fromkeys(t['alpha'])) if 'alpha' in t else [None]
 
-        if is_change:
-            vals = np.r_[x, y, 0.0]
-            ax.axhline(0, color='grey', lw=0.8); ax.axvline(0, color='grey', lw=0.8)
-        else:
-            # Star only for parents that are not runs of the figure (e.g. only phis)
-            par_vals = t.groupby('parent')[f'{quantity}_parent'].first()
-            par_vals = par_vals[~par_vals.index.isin(t.index)]
-            for par, val in par_vals.items():
-                ax.scatter(val, val, marker='*', s=320, color='gold', edgecolors='black', zorder=6)
-            if len(par_vals):
-                star_label = parent_label or (f'Parent ({par_vals.index[0]})' if len(par_vals) == 1 else 'Parent runs')
-            vals = np.r_[x, y, t[f'{quantity}_parent']]
+            for i, a in enumerate(alphas):
+                g = (t if a is None else t[t['alpha'] == a]).sort_values('iteration')
+                col = tuning_color(a, i)
+                if connect:
+                    gx, gy = list(g[f'{q}_pred']), list(g[f'{q}_real'])
+                    first_parent = g['parent'].iloc[0]
+                    if not is_change and first_parent not in t.index:   # start the line at the star
+                        p0 = g[f'{q}_parent'].iloc[0]
+                        gx, gy = [p0] + gx, [p0] + gy
+                    if len(gx) > 1:
+                        ax.plot(gx, gy, color=col, lw=1, alpha=0.6, zorder=3)
+                ax.scatter(g[f'{q}_pred'], g[f'{q}_real'], s=150, color=col, edgecolors='black',
+                           marker=tuning_marker(a, i), linewidths=0.8, zorder=5)
+                for _, row in g.iterrows():
+                    ax.annotate(str(int(row['iteration'])), (row[f'{q}_pred'], row[f'{q}_real']),
+                                ha='center', va='center', fontsize=7, fontweight='bold', color='white', zorder=6)
 
-        pad = 0.1 * (vals.max() - vals.min() or 1.0)
-        lims = [vals.min() - pad, vals.max() + pad]
-        ax.plot(lims, lims, color='grey', ls='--', lw=1, zorder=1)
-        if is_change:                                    # quadrants where the predicted change has the wrong sign
-            lo, hi = lims
-            ax.fill_between([0, hi], lo, 0, color='grey', alpha=0.12, lw=0, zorder=0)
-            ax.fill_between([lo, 0], 0, hi, color='grey', alpha=0.12, lw=0, zorder=0)
-        ax.set_xlim(lims); ax.set_ylim(lims); ax.set_aspect('equal', adjustable='box')
-        ax.set_title(var_long_name(v), fontsize=11)
-        ax.set_xlabel(f'{qname}, emulator [W m$^{{-2}}$]')
-        ax.set_ylabel(f'{qname}, model [W m$^{{-2}}$]')
-        ax.grid(alpha=0.3)
+            if is_change:
+                vals = np.r_[x, y, 0.0]
+                ax.axhline(0, color='grey', lw=0.8); ax.axvline(0, color='grey', lw=0.8)
+            else:
+                # Star only for parents that are not runs of the figure (e.g. only phis)
+                par_vals = t.groupby('parent')[f'{q}_parent'].first()
+                par_vals = par_vals[~par_vals.index.isin(t.index)]
+                for par, val in par_vals.items():
+                    ax.scatter(val, val, marker='*', s=300, color='gold', edgecolors='black', zorder=6)
+                if len(par_vals):
+                    star_label = parent_label or (f'Parent ({par_vals.index[0]})' if len(par_vals) == 1
+                                                  else 'Parent runs')
+                vals = np.r_[x, y, t[f'{q}_parent']]
+
+            pad = 0.1 * (vals.max() - vals.min() or 1.0)
+            lims = [vals.min() - pad, vals.max() + pad]
+            ax.plot(lims, lims, color='grey', ls='--', lw=1, zorder=1)
+            if is_change:                                    # quadrants where the predicted change has the wrong sign
+                lo, hi = lims
+                ax.fill_between([0, hi], lo, 0, color='grey', alpha=0.12, lw=0, zorder=0)
+                ax.fill_between([lo, 0], 0, hi, color='grey', alpha=0.12, lw=0, zorder=0)
+            ax.set_xlim(lims); ax.set_ylim(lims); ax.set_aspect('equal', adjustable='box')
+            if r == 0:
+                ax.set_title(var_long_name(v, with_symbol=False), fontsize=11)
+            ax.set_xlabel(f'{qname}, emulator [W m$^{{-2}}$]')
+            ax.set_ylabel(f'{qname}, model [W m$^{{-2}}$]')
+            ax.grid(alpha=0.3)
+            if panel_labels:
+                ax.text(-0.02, 1.02, f'({chr(97 + r * ncol + c)})', transform=ax.transAxes, fontsize=10,
+                        fontweight='bold', ha='right', va='bottom')
 
     handles = _strategy_handles([a for a in alphas if a is not None], show_alpha)
     if star_label:
         handles.append(Line2D([0], [0], marker='*', ls='', markersize=15, markerfacecolor='gold',
                               markeredgecolor='black', label=star_label))
     handles.append(Line2D([0], [0], color='grey', ls='--', lw=1, label='1:1'))
-    if is_change:
+    if any_change:
         from matplotlib.patches import Patch
         handles.append(Patch(facecolor='grey', alpha=0.25, label='wrong sign'))
     handles.append(Line2D([0], [0], marker='o', ls='', markersize=9, markerfacecolor='grey',
                           markeredgecolor='black', label='number = iteration'))
     fig.legend(handles=handles, loc='lower center', ncol=len(handles), fontsize=9, frameon=False,
                bbox_to_anchor=(0.5, -0.01))
-    plt.tight_layout(rect=(0, 0.06, 1, 1))
+    plt.tight_layout(rect=(0, 0.045 if nrow > 1 else 0.06, 1, 1))
     _handle_show_or_save(output_path)
 
 
@@ -1129,40 +1242,124 @@ def plot_sensitivity_maps_with_snr(sens_nc_path: str, path_ctrl: str, var_name: 
 # ==============================================================================
 # FIGURES FROM MAPS
 # ==============================================================================
+def _lat_label(y, _pos=None):
+    """60 -> '60°N', -30 -> '30°S', 0 -> '0°'."""
+    return '0°' if y == 0 else f'{abs(y):g}°{"N" if y > 0 else "S"}'
 
-def plot_bias_maps_zonal(bias_maps, vlim=None, output_path=None):
-    """Rows: variables. Columns: bias map and zonal-mean profile."""
-    n = len(bias_maps)
-    fig = plt.figure(figsize=(11, 3.6 * n))
-    gs = fig.add_gridspec(n, 2, width_ratios=[2.2, 1])
-    for r, (var, b) in enumerate(bias_maps.items()):
-        lim = vlim or float(abs(b).quantile(0.99))
-        ax = fig.add_subplot(gs[r, 0], projection=ccrs.PlateCarree())
-        im = b.plot(ax=ax, transform=ccrs.PlateCarree(), cmap='RdBu_r', vmin=-lim, vmax=lim, add_colorbar=False)
-        ax.coastlines()
-        ax.set_title(f'{var.upper()} bias')
-        fig.colorbar(im, ax=ax, orientation='horizontal', pad=0.08, fraction=0.06, label='W/m²')
+
+def _proj_y(lat, proj):
+    """Vertical coordinate of the latitudes ``lat`` in the projection ``proj``."""
+    lat = np.asarray(lat, dtype=float)
+    return proj.transform_points(ccrs.PlateCarree(), np.zeros_like(lat), lat)[:, 1]
+
+
+def _add_map_grid(ax, lon_labels=False):
+    """Lon/lat grid every 60°/30°, latitude labels on the left (as in the reference figure)."""
+    gl = ax.gridlines(crs=ccrs.PlateCarree(), draw_labels=True, linewidth=0.5,
+                      color='grey', alpha=0.6, linestyle='-')
+    gl.xlocator = mticker.FixedLocator(np.arange(-180, 181, 60))
+    gl.ylocator = mticker.FixedLocator([-60, -30, 0, 30, 60])
+    gl.top_labels = gl.right_labels = False
+    gl.bottom_labels = lon_labels
+    gl.xlabel_style = gl.ylabel_style = {'size': 8}
+    return gl
+
+def plot_bias_maps_zonal(bias_maps, vlim=None, metric='l1', ref_name='CERES-EBAF',
+                         central_longitude=180, lon_labels=False, panel_labels=True,
+                         output_path=None):
+    """
+    Bias maps with their zonal-mean profiles (rows: variables).
+
+    Left: bias map (model minus reference) on a Robinson projection with a lon/lat grid;
+    the title gives the global mean and the spatial error of the map. Right: zonal-mean
+    bias, with the same height as the map. All maps share one colour scale.
+
+    Args:
+        bias_maps: dict variable -> bias map (lat, lon), e.g. {'rsnt': ..., 'rlnt': ...}.
+        vlim: Colour limit [W m-2] (default: 99th percentile of |bias| over all maps).
+        metric: Spatial error in the titles ('l1' -> MAE, 'l2' -> RMSE).
+        ref_name: Name of the reference dataset, used in the titles.
+        central_longitude: Centre of the map (180 = Pacific in the middle).
+        lon_labels: Also write the longitude labels under the maps.
+        panel_labels: Write (a), (b), ... in the corner of each panel.
+        output_path: Optional file path to save the figure.
+    """
+    variables = list(bias_maps)
+    n = len(variables)
+    cname = 'MAE' if normalize_metric(metric) == 'l1' else 'RMSE'
+    lim = vlim or max(float(abs(b).quantile(0.99)) for b in bias_maps.values())
+    proj = ccrs.Robinson(central_longitude=central_longitude)
+
+    fig = plt.figure(figsize=(11, 3.4 * n + 0.8))
+    gs = fig.add_gridspec(n, 2, width_ratios=[2.3, 1], wspace=0.12, hspace=0.35,
+                          left=0.07, right=0.98, top=0.93, bottom=0.14)
+    map_axes, zon_axes = [], []
+    for r, v in enumerate(variables):
+        b = bias_maps[v]
+        m = bias_metrics(b, metric)
+
+        ax = fig.add_subplot(gs[r, 0], projection=proj)
+        im = b.plot(ax=ax, transform=ccrs.PlateCarree(), cmap='RdBu_r', vmin=-lim, vmax=lim,
+                    add_colorbar=False)
+        ax.coastlines(linewidth=0.6)
+        ax.set_global()
+        _add_map_grid(ax, lon_labels)
+        ax.set_title(f'{var_long_name(v, with_symbol=False)}: bias w.r.t. {ref_name}\n'
+                     f'global mean {m["bias"]:+.2f} W m$^{{-2}}$, {cname} {m["cost"]:.2f} W m$^{{-2}}$',
+                     fontsize=10)
+
+        # Zonal mean on the vertical coordinate of the projection, so that each latitude is
+        # at the same height as in the map (Robinson latitudes are not equally spaced)
         axz = fig.add_subplot(gs[r, 1])
         z = zonal_mean(b)
-        axz.plot(z, z.lat, color='#0072B2', lw=2)
-        axz.axvline(0, color='black', lw=0.8, alpha=0.5)
-        axz.set_ylim(-90, 90)
+        axz.plot(z, _proj_y(z.lat.values, proj), color='#0072B2', lw=1.8)
+        axz.axvline(0, color='black', lw=0.8, alpha=0.6)
+        ticks = np.arange(-90, 91, 30)
+        axz.set_ylim(_proj_y([-90, 90], proj))
+        axz.set_yticks(_proj_y(ticks, proj))
+        axz.set_yticklabels([_lat_label(t) for t in ticks])
+        axz.tick_params(labelsize=8)
         axz.grid(True, alpha=0.3)
-        axz.set_xlabel('Zonal-mean bias [W/m²]')
-    plt.tight_layout()
+        axz.set_title('Zonal mean', fontsize=10)
+        axz.set_xlabel('Bias [W m$^{-2}$]', fontsize=9)
+
+        map_axes.append(ax)
+        zon_axes.append(axz)
+
+    # Cartopy shrinks each map box to the projection aspect only when the figure is drawn:
+    # draw once, then give each zonal panel the same height as its map.
+    fig.canvas.draw()
+    for ax, axz in zip(map_axes, zon_axes):
+        pm, pz = ax.get_position(), axz.get_position()
+        axz.set_position([pz.x0, pm.y0, pz.width, pm.height])
+
+    # One colour bar under the last map (all maps share the scale)
+    pm = map_axes[-1].get_position()
+    cax = fig.add_axes([pm.x0 + 0.15 * pm.width, pm.y0 - 0.07, 0.7 * pm.width, 0.018])
+    cb = fig.colorbar(im, cax=cax, orientation='horizontal', extend='both')
+    cb.set_label(f'Bias (model minus {ref_name}) [W m$^{{-2}}$]', fontsize=9)
+    cb.ax.tick_params(labelsize=8)
+
+    if panel_labels:
+        for k, ax in enumerate([a for pair in zip(map_axes, zon_axes) for a in pair]):
+            ax.text(-0.02 if k % 2 == 0 else -0.12, 1.02, f'({chr(97 + k)})', transform=ax.transAxes,
+                    fontsize=10, fontweight='bold', ha='right', va='bottom')
+
     _handle_show_or_save(output_path)
+
 
 def plot_bias_map_comparison(tab: Dict[str, pd.DataFrame], maps: Dict[str, Dict[str, Dict[str, xr.DataArray]]],
                              runs: List[str], variables: List[str] = None, metric: str = 'l1', vlim: float = None,
-                             show_parent: bool = False, show_diff: bool = False, show_alpha: bool = False,
+                             show_parent: bool = False, show_diff: bool = False, diff_kind: str = 'abs',
+                             show_alpha: bool = False, central_longitude: float = 0, panel_labels: bool = True,
                              output_path: str = None) -> None:
     """
     Realized bias maps of a few runs side by side (rows: variables, columns: runs).
 
-    All maps of a row share the same colour scale, so the runs can be compared by eye. The
-    title of each map gives the strategy, the iteration and the run tag, plus global-mean bias
-    and spatial error (``metric``) of the map. Typical use: spatial vs global tuning at the
-    same iteration, e.g. ``runs=['v400', 'v410']``.
+    Robinson projection with a lon/lat grid, as in ``plot_bias_maps_zonal``. All bias maps of a
+    row share the same colour scale. The title of each map gives the strategy, the iteration and
+    the run tag, plus global-mean bias and spatial error (``metric``). Typical use: spatial vs
+    global tuning at the same iteration, e.g. ``runs=['v400', 'v410'], show_diff=True``.
 
     Args:
         tab, maps: Output of ``validation_table(..., return_maps=True)``.
@@ -1171,50 +1368,78 @@ def plot_bias_map_comparison(tab: Dict[str, pd.DataFrame], maps: Dict[str, Dict[
         metric: Spatial error in the titles ('l1' -> MAE, 'rmse').
         vlim: Colour limit [W m-2] (default: 99th percentile of |bias| over the maps of the row).
         show_parent: Add a first column with the parent of the first run.
-        show_diff: Add a last column with the difference between the last and the first run.
+        show_diff: Add a last column comparing the last and the first run.
+        diff_kind: 'abs' -> |bias(last)| - |bias(first)|: magenta where the last run has the larger
+            error, green where it has the smaller one; its area-weighted mean is the difference of
+            the MAE. 'bias' -> bias(last) - bias(first), i.e. the change of the field itself.
         show_alpha: Add alpha to the strategy names.
+        central_longitude: Centre of the maps (0 = Greenwich, 180 = Pacific).
+        panel_labels: Write (a), (b), ... in the corner of each map.
         output_path: Optional file path to save the figure.
     """
     variables = variables or list(tab)
     cname = 'MAE' if normalize_metric(metric) == 'l1' else 'RMSE'
+    proj = ccrs.Robinson(central_longitude=central_longitude)
 
-    # Columns: (title, function var -> map)
+    # Columns: (title, short strategy name, function var -> map)
     cols = []
     if show_parent:
         par = tab[variables[0]].loc[runs[0], 'parent']
-        cols.append((f'Parent [{par}]', lambda v: maps[v][runs[0]]['parent']))
+        cols.append((f'Parent [{par}]', par, lambda v: maps[v][runs[0]]['parent']))
     for tag in runs:
         t0 = tab[variables[0]].loc[tag]
         it = t0.get('iteration', np.nan)
         it_txt = f', iteration {int(it)}' if pd.notna(it) else ''
-        cols.append((f'{tuning_label(t0["alpha"], show_alpha)}{it_txt} [{tag}]',
-                     lambda v, tag=tag: maps[v][tag]['real']))
+        name = tuning_label(t0['alpha'], show_alpha)
+        cols.append((f'{name}{it_txt} [{tag}]', name, lambda v, tag=tag: maps[v][tag]['real']))
 
     ncol = len(cols) + int(show_diff)
-    fig, axes = plt.subplots(len(variables), ncol, figsize=(5.0 * ncol, 3.1 * len(variables) + 0.4),
-                             subplot_kw={'projection': ccrs.PlateCarree()}, squeeze=False)
+    fig, axes = plt.subplots(len(variables), ncol, figsize=(4.8 * ncol + 0.8, 2.9 * len(variables) + 0.4),
+                             subplot_kw={'projection': proj}, squeeze=False)
+    k = 0
     for r, v in enumerate(variables):
-        fields = [f(v) for _, f in cols]
+        fields = [f(v) for *_, f in cols]
         lim = vlim or max(float(abs(b).quantile(0.99)) for b in fields)
-        for c, ((title, _), b) in enumerate(zip(cols, fields)):
+        for c, ((title, _, _), b) in enumerate(zip(cols, fields)):
             ax = axes[r, c]
             im = b.plot(ax=ax, transform=ccrs.PlateCarree(), cmap='RdBu_r', vmin=-lim, vmax=lim,
                         add_colorbar=False)
-            ax.coastlines(linewidth=0.5)
+            ax.coastlines(linewidth=0.5); ax.set_global()
+            gl = _add_map_grid(ax, lon_labels=False)
+            gl.left_labels = (c == 0)                     # latitude labels only on the first column
             m = bias_metrics(b, metric)
             ax.set_title(f'{title}\nglobal mean {m["bias"]:+.2f}, {cname} {m["cost"]:.2f} W m$^{{-2}}$', fontsize=9)
-        cb = fig.colorbar(im, ax=list(axes[r, :len(cols)]), orientation='vertical', fraction=0.02, pad=0.01,
+        cb = fig.colorbar(im, ax=list(axes[r, :len(cols)]), orientation='vertical', fraction=0.02, pad=0.02,
                           extend='both')
-        cb.set_label(f'{var_long_name(v)}\nbias [W m$^{{-2}}$]', fontsize=8)
+        cb.set_label(f'{var_long_name(v, with_symbol=False)}\nbias [W m$^{{-2}}$]', fontsize=8)
+
         if show_diff:
-            d = fields[-1] - fields[len(cols) - len(runs)]
+            first, last = fields[len(cols) - len(runs)], fields[-1]
+            name_first, name_last = cols[len(cols) - len(runs)][1], cols[-1][1]
+            if diff_kind == 'abs':
+                d = abs(last) - abs(first)
+                cmap, title = 'PiYG_r', f'|bias|: {name_last.lower()} minus {name_first.lower()}'
+                foot = f'mean {bias_metrics(d, metric)["bias"]:+.2f} W m$^{{-2}}$ (= difference of {cname})'
+                clabel = 'Difference of |bias| [W m$^{-2}$]'
+            else:
+                d = last - first
+                cmap, title = 'PuOr_r', f'{name_last} minus {name_first}'
+                foot = f'global mean {bias_metrics(d, metric)["bias"]:+.2f} W m$^{{-2}}$'
+                clabel = 'Difference [W m$^{-2}$]'
             dlim = float(abs(d).quantile(0.99)) or 1.0
             ax = axes[r, -1]
-            imd = d.plot(ax=ax, transform=ccrs.PlateCarree(), cmap='PuOr_r', vmin=-dlim, vmax=dlim,
+            imd = d.plot(ax=ax, transform=ccrs.PlateCarree(), cmap=cmap, vmin=-dlim, vmax=dlim,
                          add_colorbar=False)
-            ax.coastlines(linewidth=0.5)
-            ax.set_title(f'{runs[-1]} minus {runs[0]}\nglobal mean {bias_metrics(d, metric)["bias"]:+.2f} W m$^{{-2}}$',
-                         fontsize=9)
+            ax.coastlines(linewidth=0.5); ax.set_global()
+            gl = _add_map_grid(ax, lon_labels=False)
+            gl.left_labels = False
+            ax.set_title(f'{title}\n{foot}', fontsize=9)
             cbd = fig.colorbar(imd, ax=ax, orientation='vertical', fraction=0.04, pad=0.02, extend='both')
-            cbd.set_label('difference [W m$^{-2}$]', fontsize=8)
+            cbd.set_label(clabel, fontsize=8)
+
+        if panel_labels:
+            for c in range(ncol):
+                axes[r, c].text(-0.02, 1.02, f'({chr(97 + k)})', transform=axes[r, c].transAxes,
+                                fontsize=10, fontweight='bold', ha='right', va='bottom')
+                k += 1
     _handle_show_or_save(output_path)

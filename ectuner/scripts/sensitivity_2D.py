@@ -27,30 +27,29 @@ def get_var_2d(ds, varname):
         return formulas[varname](ds)
     raise ValueError(f"Variable {varname} not found and no formula defined.")
 
+_REGRIDDERS = {}
+
+def get_regridder(raw_file_path, target_grid, method):
+    """Build the regridder once per (source file, target grid, method) and reuse it."""
+    key = (raw_file_path, target_grid, method)
+    if key not in _REGRIDDERS:
+        ds_raw = xr.open_dataset(raw_file_path)
+        t_dim = 'time_counter' if 'time_counter' in ds_raw.dims else 'time'
+        source_grid = ds_raw.isel({t_dim: 0})
+        if 'lat' in source_grid.coords: source_grid.lat.attrs['units'] = 'degrees_north'
+        if 'lon' in source_grid.coords: source_grid.lon.attrs['units'] = 'degrees_east'
+        print(f"      Computing {method} weights (only once)...")
+        weights = cdo_generate_weights(source_grid, target_grid=target_grid, method=method)
+        _REGRIDDERS[key] = Regridder(weights=weights)
+    return _REGRIDDERS[key]
+
 def regrid_to_regular_smm_safe(ds_averaged, target_grid, method, raw_file_path, varname=None):
     """Regrid unstructured/model grid to regular grid safely"""
-    # Assegna un nome se manca, per evitare il crash di smmregrid
     if varname and ds_averaged.name is None:
         ds_averaged.name = varname
-
     if 'lat' in ds_averaged.coords and 'lon' in ds_averaged.coords and 'cell' not in ds_averaged.dims:
         return ds_averaged
-
-    ds_raw = xr.open_dataset(raw_file_path)
-    t_dim = 'time_counter' if 'time_counter' in ds_raw.dims else 'time'
-    source_grid = ds_raw.isel({t_dim: 0}) 
-
-    if 'lat' in source_grid.coords: source_grid.lat.attrs['units'] = 'degrees_north'
-    if 'lon' in source_grid.coords: source_grid.lon.attrs['units'] = 'degrees_east'
-
-    try:
-        weights = cdo_generate_weights(source_grid, target_grid=target_grid, method=method)
-    except Exception as e:
-        print(f"      {method} failed: {e}. Trying 'bil'...")
-        weights = cdo_generate_weights(source_grid, target_grid=target_grid, method='bil')
-    
-    regridder = Regridder(weights=weights)
-    return regridder.regrid(ds_averaged)
+    return get_regridder(raw_file_path, target_grid, method).regrid(ds_averaged)
 
 def compute_slope_and_linearity_2d(y_m, y_ref, y_p, x_vals):
     """Linear regression on 3 points for every pixel"""
@@ -71,6 +70,15 @@ def compute_slope_and_linearity_2d(y_m, y_ref, y_p, x_vals):
                           input_core_dims=[["param_change"], ["param_change"]],
                           output_core_dims=[[], []], vectorize=True, 
                           dask="parallelized", output_dtypes=[float, float])
+
+def select_tags(tunsets, p, ref_tag, tol=1e-10):
+    """Most extreme runs below/above the reference run where p really changed; the reference run if a side is missing."""
+    ref_value = tunsets[ref_tag][p]
+    lower = [t for t in tunsets if p in tunsets[t] and tunsets[t][p] < ref_value - tol]
+    upper = [t for t in tunsets if p in tunsets[t] and tunsets[t][p] > ref_value + tol]
+    tag_m = min(lower, key=lambda t: tunsets[t][p]) if lower else ref_tag
+    tag_p = max(upper, key=lambda t: tunsets[t][p]) if upper else ref_tag
+    return tag_m, tag_p
 
 def parse_args():
     parser = argparse.ArgumentParser(description='Calc 2D sensitivity maps')
@@ -120,19 +128,18 @@ def main():
     
     print(f"Reference experiment: {ref_tag}")
 
-    # 2. Map parameters to experiments (Auto-discovery)
-    # We need a 'min' and a 'max' for each parameter
-    pardict = compare_with_reference(tunsets, reference_dict)
-    
+    # 2. Map parameters to experiments: most extreme perturbed run on each side of the reference
     param_map = {}
     for p in reference_dict.keys():
-        if p in pardict:
-            param_map[p] = [pardict[p]['min_tag'], pardict[p]['max_tag']]
-            if not pardict[p]['changed_from_reference']:
-                print(f"   ! Warning: Parameter {p} has no perturbations. Sensitivity will be zero.")
-        else:
-            print(f"   ! Warning: Parameter {p} defined in config but not found in YAML files.")
-    
+        if p not in tunsets[ref_tag]:
+            print(f"   ! Warning: Parameter {p} not found in reference tag {ref_tag}. Skipping.")
+            continue
+        tag_m, tag_p = select_tags(tunsets, p, ref_tag)
+        if tag_m == ref_tag and tag_p == ref_tag:
+            print(f"   ! Warning: Parameter {p} has no perturbations. Skipped.")
+            continue
+        param_map[p] = (tag_m, tag_p)
+
     print(f"Parameters to process: {list(param_map.keys())}")
 
     # 3. Load 2D Data (Scratch)
@@ -192,6 +199,8 @@ def main():
     output_file = config['files']['sensitivity_nc'].format(year1=y1, year2=y2)
     
     encoding = {v: {'zlib': True, 'complevel': 4} for v in ds_master.data_vars}
+    ds_master.attrs['reference_tag'] = ref_tag
+    ds_master.attrs['years'] = f'{y1}-{y2}'
     ds_master.to_netcdf(output_file, encoding=encoding)
     print(f"\nSuccess! 2D Sensitivities saved to: {output_file}")
 
