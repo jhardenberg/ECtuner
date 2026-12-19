@@ -99,3 +99,50 @@ def mock_2d_data():
         'weights_flux': {'net_toa': 1.0},
         'weights_region': {'Global': 1.0}
     }
+
+@pytest.fixture
+def mock_2d_grid():
+    """
+    Mock 2D dataset with spatial structure: 6 latitudes x 8 longitudes, 2 variables and
+    4 parameters with different (random but fixed) sensitivity patterns, and one missing
+    pixel in one variable. Unlike ``mock_2d_data`` its spatial matrix has full rank.
+    """
+    from ectuner.libs.utils import get_region_mask
+
+    rng = np.random.default_rng(7)
+    lat = np.array([-75.0, -45.0, -15.0, 15.0, 45.0, 75.0])
+    lon = np.arange(0.0, 360.0, 45.0)
+    variables = ['rsnt', 'rlnt']
+    parameters = ['paramA', 'paramB', 'paramC', 'paramD']
+    ref_params = {'paramA': 1.0, 'paramB': 2.0e-4, 'paramC': 300.0, 'paramD': 0.5}
+    current_values = {'paramA': 1.1, 'paramB': 1.8e-4, 'paramC': 300.0, 'paramD': 0.45}
+
+    # slopes per unit absolute change: of order 5 W m-2 per unit relative change
+    slope = rng.normal(size=(len(variables), len(parameters), len(lat), len(lon))) * 5.0
+    slope += rng.normal(size=(len(variables), len(parameters), 1, 1)) * 5.0          # a mean effect too
+    slope /= np.array([ref_params[p] for p in parameters])[None, :, None, None]
+    ds_sens = xr.Dataset(
+        {"slope": (("variable", "parameter", "lat", "lon"), slope),
+         "r2": (("variable", "parameter", "lat", "lon"), np.ones_like(slope))},
+        coords={"variable": variables, "parameter": parameters, "lat": lat, "lon": lon})
+
+    bias_maps, ref_maps = {}, {}
+    for i, var in enumerate(variables):
+        values = rng.normal(size=(len(lat), len(lon))) * 3.0 + (1.5 if i == 0 else -1.0)
+        if i == 1:
+            values[2, 3] = np.nan
+        bias_maps[var] = xr.DataArray(values, coords=[lat, lon], dims=["lat", "lon"])
+        ref_maps[var] = xr.DataArray(np.full((len(lat), len(lon)), 240.0 if i == 0 else -240.0),
+                                     coords=[lat, lon], dims=["lat", "lon"])
+
+    weights_region = {'Global': 1.0}
+    return {
+        'bias_maps': bias_maps,
+        'ref_maps': ref_maps,
+        'ds_sens': ds_sens,
+        'mask_2d': get_region_mask(ds_sens, weights_region),
+        'current_values': current_values,
+        'ref_params': ref_params,
+        'weights_flux': {'rsnt': 2.0, 'rlnt': 1.0},
+        'weights_region': weights_region
+    }

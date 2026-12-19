@@ -13,7 +13,7 @@ from typing import Dict, List, Tuple, Any, Union, Optional, TYPE_CHECKING
 
 from .result import TuningResult
 from .utils import REGION_BOUNDS, normalize_metric, build_targets_1d
-from .nullspace import solve_bvls
+from .nullspace import solve_bvls, solve_spatial
 
 
 if TYPE_CHECKING:
@@ -162,7 +162,7 @@ class BaseTuner(ABC):
         Args:
             method: The optimization algorithm to use. Supported values: 'L-BFGS-B', 
                 'dual_annealing', 'differential_evolution', 'shgo'. 'bvls' (deterministic
-                bounded least squares) is handled by Tuner1D only.
+                bounded least squares) is handled by the tuner classes themselves.
 
         Returns:
             An array containing the optimal changes found for the free parameters.
@@ -205,7 +205,7 @@ class BaseTuner(ABC):
         elif method == 'shgo':
             result = optimize.shgo(self._objective_function, self.bounds)
         elif method == 'bvls':
-            raise NotImplementedError("Method 'bvls' is available for 1D tuning only.")
+            raise NotImplementedError("Method 'bvls' is not available for this tuner.")
         else:
             raise ValueError(f"Method {method} not supported.")
             
@@ -546,6 +546,9 @@ class Tuner2D(BaseTuner):
         self.sens_matrices_spatial = {}
         self.sens_matrices_global = {}
         self.weights_vector_var = {}
+        self.lat_flat = {}
+        self.exact_vars: List[str] = []
+        self._solver_info: Optional[Dict[str, Any]] = None
         self.mask_2d: Any = None
     
     def _apply_frozen_shift(self) -> None:
@@ -595,8 +598,14 @@ class Tuner2D(BaseTuner):
             ref_maps: Dictionary mapping variable names to their reference arrays.
             ds_sens: The 2D sensitivity dataset.
             mask_2d: The regional and area-weighted mask.
-            weights_flux: Weights for the tuning target variables.
+            weights_flux: Weights for the tuning target variables. A negative weight means
+                that the global mean of the variable is held exactly (method 'bvls'); its
+                size is the weight of the variable in the cost.
             weights_region: Weights for the spatial regions.
+
+        Raises:
+            ValueError: If a variable with a negative weight has no bias map, or if a region
+                weight is negative.
         """
         self.logger.info("Flattening data")
         self.bias_maps_2d = bias_maps
@@ -606,11 +615,17 @@ class Tuner2D(BaseTuner):
 
         self.weights_flux = {k: float(v) for k, v in weights_flux.items()}
         self.weights_region = {k: float(v) for k, v in weights_region.items()}
-        negative = [k for k, v in self.weights_flux.items() if v < 0]
-        if negative:
-            raise NotImplementedError(f"Negative weights (targets held exactly: {negative}) are only "
-                                      f"supported in 1D tuning.")
+        negative_regions = [k for k, v in self.weights_region.items() if v < 0]
+        if negative_regions:
+            raise ValueError(f"weights_region cannot be negative ({negative_regions}): to hold a global mean "
+                             f"exactly, give the negative weight to the variable in 'weights'.")
         self.target_vars = list(bias_maps.keys())
+        negative = [k for k, v in self.weights_flux.items() if v < 0]
+        missing = [k for k in negative if k not in self.target_vars]
+        if missing:
+            raise ValueError(f"Negative weight (global mean held exactly) for {missing}, but there is no 2D "
+                             f"map for it: use a variable with a reference map, or a weight of 0.")
+        self.exact_vars = [v for v in self.target_vars if v in negative]
 
         self._apply_frozen_shift()
 
@@ -624,6 +639,8 @@ class Tuner2D(BaseTuner):
             
             self.weights_vector_var[var] = mask_ordered.values.flatten()[valid_pix]
             self.bias_flat[var] = b_ordered.values.flatten()[valid_pix]
+            lat_2d = np.broadcast_to(b_ordered['lat'].values[:, None], b_ordered.shape)
+            self.lat_flat[var] = lat_2d.flatten()[valid_pix]
 
             slopes = []
             for p in self.opt_params:
@@ -636,11 +653,14 @@ class Tuner2D(BaseTuner):
     def _objective_function(self, changes: np.ndarray) -> float:
         """
         Fast numpy-based hybrid cost function combining spatial and global errors.
+
+        A variable with a negative weight (global mean held exactly, method 'bvls') counts
+        with the size of its weight.
         """
         total_error = 0.0
         
         for var in self.target_vars:
-            w_flux = self.weights_flux.get(var, 0.0)
+            w_flux = abs(self.weights_flux.get(var, 0.0))
             if w_flux <= 0: continue
                 
             w_v = self.weights_vector_var[var]
@@ -671,6 +691,95 @@ class Tuner2D(BaseTuner):
                 param_penalty += ((ref_val - new_val) / ref_val) ** 2
                              
         return total_error + (param_penalty * self.penalty)
+
+    def _global_mean(self, var: str, changes: Optional[np.ndarray] = None) -> float:
+        """
+        Global mean of the bias of a variable, with cos(latitude) weights over all its valid
+        pixels: the value of the 'Global' row of the bias table. It does not depend on
+        ``weights_region``.
+
+        Args:
+            var: The variable.
+            changes: Changes of the free parameters. None: the bias before tuning.
+
+        Returns:
+            The global-mean bias.
+        """
+        field = self.bias_flat[var]
+        if changes is not None:
+            field = field + self.sens_matrices_spatial[var] @ changes
+        return float(np.average(field, weights=np.cos(np.deg2rad(self.lat_flat[var]))))
+
+    def run_optimizer(self, method: str = 'dual_annealing') -> np.ndarray:
+        """
+        Executes the minimization of the 2D cost.
+
+        With 'bvls' and the squared-error metric ('l2') the cost, a convex quadratic inside the
+        bounds, is minimised exactly by a bounded least-squares solve: no random search, and
+        the seed is not used. Any other method is passed to the SciPy optimizers of the base
+        class.
+
+        For the variables with a negative weight the global mean of the bias is held exactly:
+        'bvls' brings it to zero first (level 1) and minimises the cost only along the
+        parameter changes that leave it unchanged (level 2): the mean first, then the
+        pattern. The other methods cannot do this.
+
+        Args:
+            method: The optimization algorithm to use.
+
+        Returns:
+            An array containing the optimal changes found for the free parameters.
+
+        Raises:
+            ValueError: If a variable has a negative weight and the method is not 'bvls'.
+            NotImplementedError: If 'bvls' is requested with the absolute-error metric ('l1').
+        """
+        self._solver_info = None
+        if method != 'bvls':
+            if self.exact_vars:
+                raise ValueError(f"Negative weights (global mean held exactly: {', '.join(self.exact_vars)}) "
+                                 f"need method 'bvls', not '{method}'. Use a positive weight or set "
+                                 f"method: 'bvls'.")
+            return super().run_optimizer(method)
+        if self.metric != 'l2':
+            raise NotImplementedError("Method 'bvls' needs the squared-error metric in 2D: set "
+                                      "spatial_tuning.metric: 'l2'. The absolute-error metric ('l1') is "
+                                      "available with the other methods only.")
+
+        self.logger.info("Starting Optimization (bvls)...")
+        variables = [v for v in self.target_vars if self.weights_flux.get(v, 0.0) != 0]
+        cur = np.array([self.current_values[p] for p in self.opt_params])
+        ref = np.array([self.ref_params[p] for p in self.opt_params])
+        zero_ref = [p for p, r in zip(self.opt_params, ref) if r == 0]
+        if zero_ref:
+            self.logger.warning(f"Reference value 0 for {', '.join(zero_ref)}: scaled by the current value, "
+                                f"no penalty, kept close to the current value where the cost allows.")
+        if self.exact_vars:
+            self.logger.info(f"bvls: global mean held exactly (level 1) for: {', '.join(self.exact_vars)}")
+        changes, info = solve_spatial(
+            [self.sens_matrices_spatial[v] for v in variables],
+            [self.bias_flat[v] for v in variables],
+            [self.weights_vector_var[v] for v in variables],
+            [abs(self.weights_flux[v]) for v in variables],
+            cur, ref, self.bounds, penalty=self.penalty, alpha=self.alpha,
+            exact=[v in self.exact_vars for v in variables],
+            mean_area=[np.cos(np.deg2rad(self.lat_flat[v])) for v in variables])
+        self._solver_info = info
+        if self.exact_vars:
+            info['exact_targets'] = [f"{v} | ALL | Global" for v in self.exact_vars]
+            left = {v: self._global_mean(v, changes) for v in self.exact_vars}
+            missed = [f"{v}: {r:+.4f}" for v, r in left.items() if abs(r) > 1e-6]
+            if missed:
+                self.logger.warning("bvls: the bounds do not allow these global means to reach zero; they are "
+                                    "held at the closest values reached. Remaining bias: " + '; '.join(missed))
+            self.logger.info(f"bvls: {info['exact_nullspace_dim']} parameter directions leave the held means "
+                             f"unchanged and are used for the rest of the cost.")
+        self.logger.info(f"bvls: deterministic solve, seed not used. Stage: {info['stage']}; "
+                         f"rank of the cost {info['targets_rank']}, free directions {info['nullspace_dim']}.")
+        if info['stage'] != 'unique':
+            self.logger.info("bvls: several parameter sets give the same cost; the one closest to the "
+                             "reference values was chosen.")
+        return changes
 
     def optimize(self, method: str = 'dual_annealing') -> TuningResult:
         """
@@ -711,6 +820,15 @@ class Tuner2D(BaseTuner):
         result.metrics['inc'] = self.inc
         result.metrics['bounds_around'] = self.bounds_around
         result.metrics['score_init'] = score_init
+        if self._solver_info is not None:
+            result.metrics['solver'] = 'bvls'
+            result.metrics['bvls_stage'] = self._solver_info['stage']
+            result.metrics['score_final'] = float(self._objective_function(free_changes))
+            for key in ('targets_singular_values', 'targets_rank', 'nullspace_dim',
+                        'exact_targets', 'exact_residual', 'exact_rank', 'exact_nullspace_dim',
+                        'exact_singular_values', 'spatial_nullspace_singular_values'):
+                if key in self._solver_info:
+                    result.metrics[key] = self._solver_info[key]
         
         tot_spat = 0.0
         tot_glob = 0.0
@@ -718,7 +836,7 @@ class Tuner2D(BaseTuner):
         tot_glob_init = 0.0
         
         for var in self.target_vars:
-            w_flux = self.weights_flux.get(var, 0.0)
+            w_flux = abs(self.weights_flux.get(var, 0.0))
             w_v = self.weights_vector_var[var]
 
             res_spat_init = self.bias_flat[var]
@@ -787,7 +905,9 @@ class Tuner2D(BaseTuner):
 
             for region, bounds in REGION_BOUNDS.items():
                 reg_w = self.weights_region.get(region, 0.0)
-                combined_w = var_w * reg_w
+                # A negative weight holds the global mean: only the Global row carries the sign
+                held_here = var_w < 0 and region == 'Global'
+                combined_w = var_w * (reg_w if reg_w > 0 else 1.0) if held_here else abs(var_w) * reg_w
 
                 low, high = bounds
                 lat = b_init_map.lat
@@ -813,7 +933,7 @@ class Tuner2D(BaseTuner):
                     'status': 'IMPROVED' if abs(final_val) < abs(init_val) else 'WORSENED'
                 }
 
-                if combined_w > 0:
+                if combined_w > 0 or held_here:
                     evaluation['targets'].append(row_data)
                 else:
                     evaluation['diagnostics'].append(row_data)

@@ -1,21 +1,23 @@
 """
-Deterministic solver for the 1D (global) tuning cost.
+Deterministic solvers for the tuning costs.
 
 The 1D cost is a weighted sum of squared biases, linear in the parameter changes, plus a
-quadratic penalty, inside box bounds. Its minimum can therefore be computed directly, as a
-bounded linear least-squares problem, with no random search and no seed.
+quadratic penalty, inside box bounds. The 2D cost with the squared-error metric ('l2') has
+the same form, with one term per grid cell. The minimum can therefore be computed directly,
+as a bounded linear least-squares problem, with no random search and no seed.
 
 When the minimum is not a single point (few targets, many parameters, no penalty) the
 solution returned is the one that leaves the parameters closest to their reference values.
 
 Some targets can be held exactly: they are solved first, on their own (level 1), and the
 remaining cost is then minimised only along the parameter changes that leave them
-unchanged (level 2), i.e. in their null space.
+unchanged (level 2), i.e. in their null space. In 2D the targets held are the area means of
+the variables, and level 2 is the spatial cost: the mean first, then the pattern.
 
 Pure NumPy / SciPy: no logger and no configuration object, so that the functions can be
 reused outside the tuner classes.
 """
-from typing import Any, Dict, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 from scipy.optimize import lsq_linear
@@ -149,6 +151,84 @@ def _solve_stage(A: np.ndarray, b: np.ndarray, lo: np.ndarray, hi: np.ndarray,
     return z, True
 
 
+def _solve_levels(levels: Sequence[Tuple[np.ndarray, np.ndarray]], z_lo: np.ndarray, z_hi: np.ndarray,
+                  rtol: float = RTOL) -> Tuple[np.ndarray, str, List[int]]:
+    """
+    Minimises a sequence of least-squares problems in strict priority order, inside bounds.
+
+    Level ``k`` is ``min |A_k @ z - b_k|**2``. Each level only chooses among the points that
+    are equally good for the earlier ones. If the last level still leaves a choice, the point
+    with the smallest ``|z|`` is taken.
+
+    Args:
+        levels: ``(A_k, b_k)`` for each level, first priority first. A level with no rows
+            is skipped.
+        z_lo, z_hi: Bounds on ``z``.
+        rtol: Relative tolerance on the singular values.
+
+    Returns:
+        The solution, the stage ('unique': the levels determine a single point;
+        'closed-form': smallest ``|z|`` with no bound active; 'bounded': smallest ``|z|``
+        with bounds active) and, for each level, the number of independent conditions held
+        once it is solved (cumulative).
+
+    Raises:
+        RuntimeError: If the bounded solver does not converge.
+    """
+    # Parameters whose bounds leave no room are set aside
+    fixed = z_hi - z_lo <= 0
+    z = z_lo.copy()
+    stage = 'unique'
+    ranks = [0] * len(levels)
+    if not fixed.all():
+        lo_v, hi_v = z_lo[~fixed], z_hi[~fixed]
+        nv = len(lo_v)
+        zv, held, bounded = np.clip(np.zeros(nv), lo_v, hi_v), None, False
+        for i, (Ak, bk) in enumerate(levels):
+            if Ak.shape[0] == 0:
+                ranks[i] = ranks[i - 1] if i else 0
+                continue
+            Av, bv = Ak[:, ~fixed], bk - Ak[:, fixed] @ z_lo[fixed]
+            zv, used_bounds = _solve_stage(Av, bv, lo_v, hi_v, held, rtol)
+            held = _hold(Av, Av @ zv, rtol, prior=held)       # what this level reached is kept
+            bounded = bounded or used_bounds
+            ranks[i] = held[0].shape[0]
+        if held is None or held[2].shape[1] > 0:
+            # The minimum is not a single point: among its points, the closest to the reference
+            zv, used_bounds = _solve_stage(np.eye(nv), np.zeros(nv), lo_v, hi_v, held, rtol)
+            stage = 'bounded' if (bounded or used_bounds) else 'closed-form'
+        z[~fixed] = zv
+    return z, stage, ranks
+
+
+def _relative(cur: np.ndarray, ref: np.ndarray, bounds: Sequence[Tuple[float, float]]
+              ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Change of variable from absolute changes ``c`` to ``z``, the relative distance from the
+    reference after the change (from the current value where the reference is zero):
+    ``c = scale * (z - d)``.
+
+    Returns:
+        ``scale``, ``d``, the bounds on ``z`` (low, high), the bounds on ``c`` (low, high)
+        and the flags of the parameters whose reference is zero.
+
+    Raises:
+        ValueError: If a bound is inverted, or a parameter has both reference and current
+            value equal to zero.
+    """
+    lo_c = np.array([bd[0] for bd in bounds], dtype=float)
+    hi_c = np.array([bd[1] for bd in bounds], dtype=float)
+    if np.any(lo_c > hi_c):
+        raise ValueError("Each lower bound must not exceed the upper bound.")
+    zero_ref = ref == 0
+    if np.any(zero_ref & (cur == 0)):
+        raise ValueError("A parameter with reference value 0 and current value 0 has no scale: freeze it.")
+    scale = np.where(zero_ref, cur, ref)
+    d = np.where(zero_ref, 0.0, (cur - ref) / scale)
+    z_a, z_b = d + lo_c / scale, d + hi_c / scale
+    return scale, d, np.minimum(z_a, z_b), np.maximum(z_a, z_b), lo_c, hi_c, zero_ref
+
+
 def solve_bvls(
     S: np.ndarray,
     diff: np.ndarray,
@@ -212,19 +292,8 @@ def solve_bvls(
     exact = np.zeros(len(w), dtype=bool) if exact is None else np.asarray(exact, dtype=bool).ravel()
     if len(exact) != len(w):
         raise ValueError(f"'exact' needs one flag per target: got {len(exact)} for {len(w)} targets.")
-    lo_c = np.array([bd[0] for bd in bounds], dtype=float)
-    hi_c = np.array([bd[1] for bd in bounds], dtype=float)
-    if np.any(lo_c > hi_c):
-        raise ValueError("Each lower bound must not exceed the upper bound.")
-    zero_ref = ref == 0
-    if np.any(zero_ref & (cur == 0)):
-        raise ValueError("A parameter with reference value 0 and current value 0 has no scale: freeze it.")
-
     # z: relative distance from the reference after the change (from the current value if ref = 0)
-    scale = np.where(zero_ref, cur, ref)
-    d = np.where(zero_ref, 0.0, (cur - ref) / scale)
-    z_a, z_b = d + lo_c / scale, d + hi_c / scale
-    z_lo, z_hi = np.minimum(z_a, z_b), np.maximum(z_a, z_b)
+    scale, d, z_lo, z_hi, lo_c, hi_c, zero_ref = _relative(cur, ref, bounds)
 
     sw = np.sqrt(w)
     G = sw[:, None] * S * scale                   # weighted residual after the change = G @ z + h
@@ -236,29 +305,8 @@ def solve_bvls(
         b = np.concatenate([b, np.zeros(int(np.sum(~zero_ref)))])
     levels = [(G[exact], -h[exact]), (A, b)]
 
-    # Parameters whose bounds leave no room are set aside
-    fixed = z_hi - z_lo <= 0
-    z = z_lo.copy()
-    stage = 'unique'
-    exact_rank = 0
-    if not fixed.all():
-        lo_v, hi_v = z_lo[~fixed], z_hi[~fixed]
-        nv = len(lo_v)
-        zv, held, bounded = np.clip(np.zeros(nv), lo_v, hi_v), None, False
-        for i, (Ak, bk) in enumerate(levels):
-            if Ak.shape[0] == 0:
-                continue
-            Av, bv = Ak[:, ~fixed], bk - Ak[:, fixed] @ z_lo[fixed]
-            zv, used_bounds = _solve_stage(Av, bv, lo_v, hi_v, held, rtol)
-            held = _hold(Av, Av @ zv, rtol, prior=held)       # what this level reached is kept
-            bounded = bounded or used_bounds
-            if i == 0:
-                exact_rank = held[0].shape[0]
-        if held is None or held[2].shape[1] > 0:
-            # The minimum is not a single point: among its points, the closest to the reference
-            zv, used_bounds = _solve_stage(np.eye(nv), np.zeros(nv), lo_v, hi_v, held, rtol)
-            stage = 'bounded' if (bounded or used_bounds) else 'closed-form'
-        z[~fixed] = zv
+    z, stage, ranks = _solve_levels(levels, z_lo, z_hi, rtol)
+    exact_rank = ranks[0]
 
     changes = np.clip(scale * (z - d), lo_c, hi_c)
     sigma = np.linalg.svd(G, compute_uv=False)
@@ -274,4 +322,240 @@ def solve_bvls(
         info['exact_residual'] = float(np.linalg.norm(G[exact] @ z + h[exact]))
         info['exact_rank'] = exact_rank
         info['exact_nullspace_dim'] = n - exact_rank
+    return changes, info
+
+
+def region_mean_rows(sens: np.ndarray, lat: np.ndarray,
+                     regions: Sequence[Tuple[float, float]]) -> np.ndarray:
+    """
+    Area mean of each column of a pixel-level array over latitude bands.
+
+    Args:
+        sens: One row per pixel and one column per parameter (or a vector, one value per
+            pixel): slopes, or biases.
+        lat: Latitude of each pixel, in degrees.
+        regions: (south, north) limits of each band, in degrees, both included.
+
+    Returns:
+        Array of shape (n_regions, n_columns): the cos(latitude)-weighted mean over the
+        pixels of each band.
+
+    Raises:
+        ValueError: If the shapes do not match or a band holds no pixel.
+    """
+    sens = np.asarray(sens, dtype=float)
+    sens = sens[:, None] if sens.ndim == 1 else sens
+    lat = np.asarray(lat, dtype=float).ravel()
+    if len(lat) != sens.shape[0]:
+        raise ValueError(f"One latitude per pixel is needed: got {len(lat)} for {sens.shape[0]} pixels.")
+    coslat = np.cos(np.deg2rad(lat))
+    rows = []
+    for low, high in regions:
+        weight = np.where((lat >= low) & (lat <= high), coslat, 0.0)
+        if weight.sum() <= 0:
+            raise ValueError(f"No pixel between latitudes {low} and {high}.")
+        rows.append(weight @ sens / weight.sum())
+    return np.array(rows)
+
+
+def compress_rows(A: np.ndarray, r: np.ndarray) -> Tuple[np.ndarray, np.ndarray, float]:
+    """
+    Replaces a tall least-squares problem by a small one with the same cost.
+
+    Args:
+        A: Matrix with one row per residual (for instance per pixel) and one column per
+            parameter.
+        r: Residual for zero change, one value per row.
+
+    Returns:
+        ``R``, ``q`` and ``rest`` such that ``|A @ c + r|**2 == |R @ c + q|**2 + rest**2``
+        for every ``c``. ``R`` has at most as many rows as columns.
+    """
+    A = np.atleast_2d(np.asarray(A, dtype=float))
+    r = np.asarray(r, dtype=float).ravel()
+    n = A.shape[1]
+    if A.shape[0] <= n:
+        return A, r, 0.0
+    T = np.linalg.qr(np.column_stack([A, r]), mode='r')
+    return T[:n, :n], T[:n, n], float(abs(T[n, n]))
+
+
+def _spatial_levels(n: int, sens: Sequence[np.ndarray], bias: Sequence[np.ndarray], area: Sequence[np.ndarray],
+                    w: np.ndarray, alpha: float, exact: np.ndarray,
+                    mean_area: Optional[Sequence[np.ndarray]] = None
+                    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]:
+    """
+    Rows of the 2D cost: the means to hold (level 1) and the cost itself (level 2).
+
+    Returns:
+        ``A1``, ``r1``, ``A2``, ``r2`` and ``rest``: the weighted residuals after a change
+        ``c`` are ``A1 @ c + r1`` and ``A2 @ c + r2``, and the cost is
+        ``|A2 @ c + r2|**2 + rest**2``.
+    """
+    A1, r1, A2, r2, rest2 = [np.zeros((0, n))], [np.zeros(0)], [np.zeros((0, n))], [np.zeros(0)], 0.0
+    for i, (S, b, a, wv, held) in enumerate(zip(sens, bias, area, w, exact)):
+        if wv == 0:
+            continue
+        a_hat = a / a.sum()
+        if held:
+            m_hat = a_hat if mean_area is None else mean_area[i] / mean_area[i].sum()
+            A1.append(np.sqrt(wv) * (m_hat @ S)[None, :])
+            r1.append(np.array([np.sqrt(wv) * float(m_hat @ b)]))
+        if alpha > 0:
+            A2.append(np.sqrt(wv * alpha) * (a_hat @ S)[None, :])
+            r2.append(np.array([np.sqrt(wv * alpha) * float(a_hat @ b)]))
+        if alpha < 1:
+            pix = np.sqrt(wv * (1.0 - alpha) * a_hat)
+            R, q, rest = compress_rows(pix[:, None] * S, pix * b)
+            A2.append(R)
+            r2.append(q)
+            rest2 += rest ** 2
+    return np.vstack(A1), np.concatenate(r1), np.vstack(A2), np.concatenate(r2), float(np.sqrt(rest2))
+
+
+def spatial_cost_rows(sens: Sequence[np.ndarray], bias: Sequence[np.ndarray], area: Sequence[np.ndarray],
+                      w: Sequence[float], alpha: float = 0.0) -> Tuple[np.ndarray, np.ndarray, float]:
+    """
+    The 2D cost with the squared-error metric, as a small least-squares problem.
+
+    The cost of a change ``c`` is, summed over the variables ``v``,
+    ``w_v * [(1 - alpha) * mean((bias_v + S_v @ c)**2) + alpha * mean(bias_v + S_v @ c)**2]``,
+    with area-weighted means over the pixels. The penalty is not included.
+
+    Args:
+        sens: For each variable, slopes of shape (n_pixels, n_parameters), per unit absolute
+            change. The pixels can differ from one variable to the next.
+        bias: For each variable, the bias of each pixel before the change.
+        area: For each variable, the weight of each pixel (any normalisation).
+        w: Weight of each variable, not negative.
+        alpha: Blend between the spatial term (0) and the term on the area mean (1).
+
+    Returns:
+        ``A``, ``r`` and ``rest`` such that the cost is ``|A @ c + r|**2 + rest**2``.
+    """
+    w = np.asarray(w, dtype=float).ravel()
+    sens = [np.atleast_2d(np.asarray(S, dtype=float)) for S in sens]
+    if not sens:
+        raise ValueError("At least one variable is needed.")
+    _, _, A, r, rest = _spatial_levels(sens[0].shape[1], sens, bias, area, w, float(alpha),
+                                       np.zeros(len(w), dtype=bool))
+    return A, r, rest
+
+
+def solve_spatial(
+    sens: Sequence[np.ndarray],
+    bias: Sequence[np.ndarray],
+    area: Sequence[np.ndarray],
+    w: Sequence[float],
+    cur: np.ndarray,
+    ref: np.ndarray,
+    bounds: Sequence[Tuple[float, float]],
+    penalty: float = 0.0,
+    alpha: float = 0.0,
+    exact: Optional[Sequence[bool]] = None,
+    mean_area: Optional[Sequence[np.ndarray]] = None,
+    rtol: float = RTOL,
+) -> Tuple[np.ndarray, Dict[str, Any]]:
+    """
+    Exact minimum of the 2D tuning cost with the squared-error metric, inside the bounds.
+
+    The cost is the one of ``spatial_cost_rows`` plus
+    ``penalty * sum_j ((cur_j + c_j - ref_j) / ref_j)**2``, over the absolute parameter
+    changes ``c``. If several ``c`` give the same minimum, the one with the smallest relative
+    distance from the reference values is returned.
+
+    For the variables flagged in ``exact`` the mean of the bias is solved first (level 1): it
+    is brought to zero, or as close to it as the bounds allow, in which case the weights
+    decide how the remaining error is shared. The cost, unchanged, is then minimised with the
+    level-1 result held (level 2): the mean first, then the pattern.
+
+    Args:
+        sens: For each variable, slopes of shape (n_pixels, n_parameters), per unit absolute
+            change. The pixels can differ from one variable to the next.
+        bias: For each variable, the bias of each pixel before the change.
+        area: For each variable, the weight of each pixel in the cost (any normalisation).
+        w: Weight of each variable, not negative. Variables with weight 0 are ignored.
+        cur: Current parameter values.
+        ref: Reference parameter values.
+        bounds: (lowest, highest) allowed absolute change of each parameter.
+        penalty: Weight of the penalty on the relative distance from the reference.
+        alpha: Blend between the spatial term (0) and the term on the area mean (1).
+        exact: One flag per variable, True where the mean is held exactly. None: nowhere.
+        mean_area: For each variable, the weight of each pixel in the mean that is held, for
+            instance cos(latitude) over the globe when ``area`` covers only a region.
+            None: the same weights as the cost.
+        rtol: Singular values below ``rtol`` times the largest are treated as zero.
+
+    Returns:
+        The absolute changes and a dictionary with ``stage`` (as in ``solve_bvls``),
+        ``targets_singular_values``, ``targets_rank`` and ``nullspace_dim`` (of all the rows
+        of the cost, the penalty excluded, per unit relative change). With held means also
+        ``exact_residual`` (their weighted residual norm, 0 when they are met),
+        ``exact_rank``, ``exact_nullspace_dim`` (the directions left to level 2),
+        ``exact_singular_values`` (of the rows of the means) and
+        ``spatial_nullspace_singular_values`` (of the level-2 rows along those directions:
+        the leverage that is left on the maps).
+
+    Raises:
+        ValueError: If the shapes do not match, a weight is negative, alpha is outside
+            [0, 1], a bound is inverted, or a parameter has both reference and current value
+            equal to zero.
+        RuntimeError: If the bounded solver does not converge.
+    """
+    w = np.asarray(w, dtype=float).ravel()
+    cur, ref = np.asarray(cur, dtype=float).ravel(), np.asarray(ref, dtype=float).ravel()
+    n = len(cur)
+    sens = [np.atleast_2d(np.asarray(S, dtype=float)) for S in sens]
+    bias = [np.asarray(b, dtype=float).ravel() for b in bias]
+    area = [np.asarray(a, dtype=float).ravel() for a in area]
+    if not (len(sens) == len(bias) == len(area) == len(w)) or not (len(ref) == len(bounds) == n):
+        raise ValueError(f"Inconsistent sizes: {len(sens)} sens, {len(bias)} bias, {len(area)} area, "
+                         f"{len(w)} weights; cur {n}, ref {len(ref)}, bounds {len(bounds)}")
+    if mean_area is not None:
+        mean_area = [np.asarray(a, dtype=float).ravel() for a in mean_area]
+        if len(mean_area) != len(w):
+            raise ValueError(f"'mean_area' needs one array per variable: got {len(mean_area)} for {len(w)}.")
+    for i, (S, b, a) in enumerate(zip(sens, bias, area)):
+        if S.shape != (len(b), n) or len(a) != len(b) or (mean_area is not None and len(mean_area[i]) != len(b)):
+            raise ValueError(f"Inconsistent shapes for a variable: sens {S.shape}, bias {len(b)}, "
+                             f"area {len(a)}, parameters {n}")
+    if np.any(w < 0):
+        raise ValueError("Variable weights cannot be negative: flag the means to hold exactly with 'exact'.")
+    if not 0.0 <= alpha <= 1.0:
+        raise ValueError(f"alpha must lie between 0 and 1: got {alpha}.")
+    exact = np.zeros(len(w), dtype=bool) if exact is None else np.asarray(exact, dtype=bool).ravel()
+    if len(exact) != len(w):
+        raise ValueError(f"'exact' needs one flag per variable: got {len(exact)} for {len(w)} variables.")
+
+    # z: relative distance from the reference after the change (from the current value if ref = 0)
+    scale, d, z_lo, z_hi, lo_c, hi_c, zero_ref = _relative(cur, ref, bounds)
+
+    # In terms of z the residual of a pixel is (S * scale) @ z + (bias - (S * scale) @ d)
+    sens_z = [S * scale for S in sens]
+    bias_z = [b - Sz @ d for b, Sz in zip(bias, sens_z)]
+    G1, h1, G2, h2, _ = _spatial_levels(n, sens_z, bias_z, area, w, float(alpha), exact, mean_area)
+    A, b = G2, -h2
+    if penalty > 0:
+        A = np.vstack([A, np.sqrt(penalty) * np.eye(n)[~zero_ref]])
+        b = np.concatenate([b, np.zeros(int(np.sum(~zero_ref)))])
+
+    z, stage, ranks = _solve_levels([(G1, -h1), (A, b)], z_lo, z_hi, rtol)
+
+    changes = np.clip(scale * (z - d), lo_c, hi_c)
+    sigma = np.linalg.svd(np.vstack([G1, G2]), compute_uv=False)
+    rank = _rank(sigma, rtol)
+    info = {
+        'stage': stage,
+        'targets_singular_values': [float(s) for s in sigma],
+        'targets_rank': rank,
+        'nullspace_dim': n - rank,
+    }
+    if exact.any():
+        Z, sigma1, _ = null_space(G1, rtol)
+        info['exact_residual'] = float(np.linalg.norm(G1 @ z + h1))
+        info['exact_rank'] = ranks[0]
+        info['exact_nullspace_dim'] = n - ranks[0]
+        info['exact_singular_values'] = [float(s) for s in sigma1]
+        info['spatial_nullspace_singular_values'] = (
+            [float(s) for s in np.linalg.svd(G2 @ Z, compute_uv=False)] if Z.shape[1] and G2.shape[0] else [])
     return changes, info
