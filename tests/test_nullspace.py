@@ -147,3 +147,78 @@ def test_null_space():
     assert rank == 1 and Z.shape == (3, 2)
     assert np.allclose(G @ Z, 0.0, atol=1e-12)
     assert np.allclose(Z.T @ Z, np.eye(2), atol=1e-12)
+
+
+# ---------------------------------------------------------------------------------------------
+# Targets held exactly (level 1), the rest of the cost in their null space (level 2)
+# ---------------------------------------------------------------------------------------------
+
+def test_exact_target_is_met_and_the_rest_is_minimised():
+    """The exact target ends at zero; the result is the limit of a very large weight on it."""
+    S, diff, w, cur, ref, bounds = random_problem(4, 0.5)
+    exact = np.array([True, False, False, False])
+    c, info = solve_bvls(S, diff, w, cur, ref, bounds, penalty=5.0, exact=exact)
+
+    assert abs(diff[0] + S[0] @ c) < 1e-10
+    assert info['exact_residual'] < 1e-10
+    assert info['exact_rank'] == 1 and info['exact_nullspace_dim'] == 15
+
+    w_big = w.copy()
+    w_big[0] = 1e9
+    c_big, _ = solve_bvls(S, diff, w_big, cur, ref, bounds, penalty=5.0)
+    assert np.allclose(c / ref, c_big / ref, atol=1e-5)
+
+
+def test_exact_targets_do_not_degrade_when_the_bounds_are_active():
+    """Tight bounds, targets out of reach in level 2: the exact ones stay at zero."""
+    S, diff, w, cur, ref, bounds = random_problem(6, 0.1)
+    exact = np.array([True, True, False, False, False, False])
+    c, info = solve_bvls(S, diff, w, cur, ref, bounds, exact=exact)
+    lo, hi = np.array(bounds).T
+
+    assert np.all(c >= lo) and np.all(c <= hi)
+    assert np.any(np.isclose(c, lo) | np.isclose(c, hi)), "the case is meant to have active bounds"
+    assert np.all(np.abs(diff[:2] + S[:2] @ c) < 1e-9)
+    assert info['stage'] == 'bounded'
+
+    # holding two targets is a restriction: the plain weighted cost cannot be lower than without it
+    c_all, _ = solve_bvls(S, diff, w, cur, ref, bounds)
+    total = lambda x: float(np.sum(w * (diff + S @ x) ** 2))
+    assert total(c_all) <= total(c) + 1e-9
+
+
+def test_only_exact_targets_gives_the_closest_to_reference_solution():
+    """Without other targets and penalty: z = -pinv(G) h, the minimum-distance solution of the note."""
+    S, diff, w, cur, ref, bounds = random_problem(2, 0.5)
+    c, info = solve_bvls(S, diff, w, cur, ref, bounds, exact=[True, True])
+    G = S * ref
+    z = -np.linalg.pinv(G) @ (diff - G @ ((cur - ref) / ref))
+    assert np.allclose((cur + c - ref) / ref, z, atol=1e-10)
+    assert info['stage'] == 'closed-form'
+
+    # the size of the weights does not matter when the exact targets are reached
+    c2, _ = solve_bvls(S, diff, w * np.array([100.0, 0.01]), cur, ref, bounds, exact=[True, True])
+    assert np.allclose(c2 / ref, c / ref, atol=1e-9)
+
+
+def test_exact_target_out_of_reach_is_held_at_the_closest_value():
+    """inc = 0.2 on the mock: the exact target cannot reach zero; it gets as close as the bounds allow."""
+    c, info = solve_bvls(S_MOCK, DIFF_MOCK, W_MOCK, CUR_MOCK, REF_MOCK, [(-0.2, 0.2), (-0.4, 0.4)], exact=[True])
+    assert np.allclose(c, [-0.2, 0.4], atol=1e-10)
+    assert np.isclose(info['exact_residual'], 4.2)
+
+
+def test_redundant_exact_targets():
+    """net = sw + lw: holding all three is the same as holding sw and lw."""
+    S, diff, w, cur, ref, bounds = random_problem(3, 0.5)
+    S3, diff3, w3 = np.vstack([S[:2], S[0] + S[1], S[2:]]), np.insert(diff, 2, diff[0] + diff[1]), np.insert(w, 2, 50.0)
+    c_two, _ = solve_bvls(S, diff, w, cur, ref, bounds, penalty=1.0, exact=[True, True, False])
+    c_three, info = solve_bvls(S3, diff3, w3, cur, ref, bounds, penalty=1.0, exact=[True, True, True, False])
+    assert info['exact_rank'] == 2
+    assert np.allclose(c_three / ref, c_two / ref, atol=1e-9)
+    assert np.all(np.abs(diff3[:3] + S3[:3] @ c_three) < 1e-10)
+
+
+def test_exact_flags_must_match_the_targets():
+    with pytest.raises(ValueError):
+        solve_bvls(S_MOCK, DIFF_MOCK, W_MOCK, CUR_MOCK, REF_MOCK, [(-3, 3), (-6, 6)], exact=[True, False])

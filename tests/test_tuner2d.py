@@ -126,3 +126,17 @@ def test_bvls_is_not_available_in_2d(dummy_logger, mock_2d_data):
 
     with pytest.raises(NotImplementedError):
         tuner.optimize(method='bvls')
+
+
+def test_negative_weight_is_not_available_in_2d(dummy_logger, mock_2d_data):
+    """Targets held exactly (negative weight) are a 1D feature for now."""
+    import pytest
+
+    tuner = Tuner2D(inc=0.2, penalty=0.0, alpha=0.5, metric='l2', logger=dummy_logger)
+    tuner.setup_parameters(mock_2d_data['current_values'], mock_2d_data['ref_params'], {})
+    with pytest.raises(NotImplementedError):
+        tuner.prepare_data(
+            mock_2d_data['bias_maps'], mock_2d_data['ref_maps'],
+            mock_2d_data['ds_sens'], mock_2d_data['mask_2d'],
+            {'net_toa': -1.0}, mock_2d_data['weights_region']
+        )

@@ -8,6 +8,10 @@ bounded linear least-squares problem, with no random search and no seed.
 When the minimum is not a single point (few targets, many parameters, no penalty) the
 solution returned is the one that leaves the parameters closest to their reference values.
 
+Some targets can be held exactly: they are solved first, on their own (level 1), and the
+remaining cost is then minimised only along the parameter changes that leave them
+unchanged (level 2), i.e. in their null space.
+
 Pure NumPy / SciPy: no logger and no configuration object, so that the functions can be
 reused outside the tuner classes.
 """
@@ -48,16 +52,22 @@ def null_space(G: np.ndarray, rtol: float = RTOL) -> Tuple[np.ndarray, np.ndarra
     return Vt[rank:].T, sigma, rank
 
 
-def _hold(A: np.ndarray, value: np.ndarray, rtol: float) -> Held:
+def _hold(A: np.ndarray, value: np.ndarray, rtol: float, prior: Optional[Held] = None) -> Held:
     """
     Rewrites the condition ``A @ z = value`` with orthonormal rows.
 
-    Redundant rows (for instance net_toa = rsnt + rlnt) are merged.
+    Redundant rows (for instance net_toa = rsnt + rlnt) are merged. With ``prior``, a
+    condition already held, the new one is added in the directions the prior one leaves
+    free, so that the prior one is kept whatever the relative size of the two.
 
     Returns:
         ``V``, ``r`` and ``N``: ``V @ z = r`` is the same condition, and the columns of ``N``
         span the directions it leaves free.
     """
+    if prior is not None:
+        V0, r0, N0 = prior
+        Vy, ry, Ny = _hold(A @ N0, value - A @ (V0.T @ r0), rtol)
+        return np.vstack([V0, Vy @ N0.T]), np.concatenate([r0, ry]), N0 @ Ny
     U, sigma, Vt = np.linalg.svd(A, full_matrices=True)
     k = _rank(sigma, rtol)
     return Vt[:k], (U[:, :k].T @ value) / sigma[:k], Vt[k:].T
@@ -147,6 +157,7 @@ def solve_bvls(
     ref: np.ndarray,
     bounds: Sequence[Tuple[float, float]],
     penalty: float = 0.0,
+    exact: Optional[Sequence[bool]] = None,
     rtol: float = RTOL,
 ) -> Tuple[np.ndarray, Dict[str, Any]]:
     """
@@ -155,6 +166,11 @@ def solve_bvls(
     The cost is ``sum_t w_t * (diff_t + S_t . c)**2 + penalty * sum_j ((cur_j + c_j - ref_j) / ref_j)**2``
     over the absolute parameter changes ``c``. If several ``c`` give the same minimum, the one
     with the smallest relative distance from the reference values is returned.
+
+    Targets flagged in ``exact`` are taken out of that cost and solved first (level 1): they
+    are brought to zero, or as close to it as the bounds allow, in which case their weights
+    decide how the remaining error is shared. The cost of the other targets and the penalty
+    are then minimised with the level-1 result held (level 2).
 
     Parameters whose reference value is zero have no relative distance from it: they are
     scaled by their current value, are left out of the penalty (as in the cost above) and, in
@@ -168,13 +184,16 @@ def solve_bvls(
         ref: Reference parameter values.
         bounds: (lowest, highest) allowed absolute change of each parameter.
         penalty: Weight of the penalty on the relative distance from the reference.
+        exact: One flag per target, True for the targets to hold exactly. None: no such target.
         rtol: Singular values below ``rtol`` times the largest are treated as zero.
 
     Returns:
         The absolute changes and a dictionary with ``stage`` ('unique': the minimum is a
         single point; 'closed-form': tie-break with no bound active; 'bounded': tie-break
         with bounds active), ``targets_residual`` (weighted residual norm after the change),
-        ``targets_singular_values``, ``targets_rank`` and ``nullspace_dim``.
+        ``targets_singular_values``, ``targets_rank`` and ``nullspace_dim``. With exact
+        targets also ``exact_residual`` (their weighted residual norm, 0 when they are met),
+        ``exact_rank`` and ``exact_nullspace_dim`` (the directions left to level 2).
 
     Raises:
         ValueError: If the shapes do not match, a weight is negative, a bound is inverted, or
@@ -189,7 +208,10 @@ def solve_bvls(
         raise ValueError(f"Inconsistent shapes: S {S.shape}, diff {len(diff)}, w {len(w)}, "
                          f"cur {len(cur)}, ref {len(ref)}, bounds {len(bounds)}")
     if np.any(w < 0):
-        raise ValueError("Target weights cannot be negative.")
+        raise ValueError("Target weights cannot be negative: flag the targets to hold exactly with 'exact'.")
+    exact = np.zeros(len(w), dtype=bool) if exact is None else np.asarray(exact, dtype=bool).ravel()
+    if len(exact) != len(w):
+        raise ValueError(f"'exact' needs one flag per target: got {len(exact)} for {len(w)} targets.")
     lo_c = np.array([bd[0] for bd in bounds], dtype=float)
     hi_c = np.array([bd[1] for bd in bounds], dtype=float)
     if np.any(lo_c > hi_c):
@@ -207,24 +229,35 @@ def solve_bvls(
     sw = np.sqrt(w)
     G = sw[:, None] * S * scale                   # weighted residual after the change = G @ z + h
     h = sw * (diff - S @ (scale * d))
-    A, b = G, -h
+    # Level 1: the exact targets. Level 2: the other targets and the penalty.
+    A, b = G[~exact], -h[~exact]
     if penalty > 0:
-        A = np.vstack([G, np.sqrt(penalty) * np.eye(n)[~zero_ref]])
-        b = np.concatenate([-h, np.zeros(int(np.sum(~zero_ref)))])
+        A = np.vstack([A, np.sqrt(penalty) * np.eye(n)[~zero_ref]])
+        b = np.concatenate([b, np.zeros(int(np.sum(~zero_ref)))])
+    levels = [(G[exact], -h[exact]), (A, b)]
 
     # Parameters whose bounds leave no room are set aside
     fixed = z_hi - z_lo <= 0
     z = z_lo.copy()
     stage = 'unique'
+    exact_rank = 0
     if not fixed.all():
-        Av, bv = A[:, ~fixed], b - A[:, fixed] @ z_lo[fixed]
         lo_v, hi_v = z_lo[~fixed], z_hi[~fixed]
-        zv, bounded = _solve_stage(Av, bv, lo_v, hi_v, rtol=rtol)
-        if _rank(np.linalg.svd(Av, compute_uv=False), rtol) < Av.shape[1]:
+        nv = len(lo_v)
+        zv, held, bounded = np.clip(np.zeros(nv), lo_v, hi_v), None, False
+        for i, (Ak, bk) in enumerate(levels):
+            if Ak.shape[0] == 0:
+                continue
+            Av, bv = Ak[:, ~fixed], bk - Ak[:, fixed] @ z_lo[fixed]
+            zv, used_bounds = _solve_stage(Av, bv, lo_v, hi_v, held, rtol)
+            held = _hold(Av, Av @ zv, rtol, prior=held)       # what this level reached is kept
+            bounded = bounded or used_bounds
+            if i == 0:
+                exact_rank = held[0].shape[0]
+        if held is None or held[2].shape[1] > 0:
             # The minimum is not a single point: among its points, the closest to the reference
-            held = _hold(Av, Av @ zv, rtol)
-            zv, bounded_tie = _solve_stage(np.eye(Av.shape[1]), np.zeros(Av.shape[1]), lo_v, hi_v, held, rtol)
-            stage = 'bounded' if (bounded or bounded_tie) else 'closed-form'
+            zv, used_bounds = _solve_stage(np.eye(nv), np.zeros(nv), lo_v, hi_v, held, rtol)
+            stage = 'bounded' if (bounded or used_bounds) else 'closed-form'
         z[~fixed] = zv
 
     changes = np.clip(scale * (z - d), lo_c, hi_c)
@@ -237,4 +270,8 @@ def solve_bvls(
         'targets_rank': rank,
         'nullspace_dim': n - rank,
     }
+    if exact.any():
+        info['exact_residual'] = float(np.linalg.norm(G[exact] @ z + h[exact]))
+        info['exact_rank'] = exact_rank
+        info['exact_nullspace_dim'] = n - exact_rank
     return changes, info
