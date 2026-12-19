@@ -99,3 +99,78 @@ def test_optimization_convergence(dummy_logger, mock_1d_data):
     
     # The final cost found by the algorithm should be 0.0 (bias cancelled)
     assert np.isclose(result.metrics['score_final'], 0.0, atol=1e-4)
+
+def _tuner(dummy_logger, data, inc, penalty=0.0, frozen=None, seed=None):
+    tuner = Tuner1D(inc=inc, penalty=penalty, logger=dummy_logger)
+    tuner.seed = seed
+    tuner.setup_parameters(data['current_values'], data['ref_params'], frozen or {})
+    tuner.prepare_data(
+        data['sensitivity'], data['difference'], data['reference'],
+        data['weights_flux'], data['weights_season'], data['weights_region']
+    )
+    return tuner
+
+
+def test_bvls_closest_to_reference(dummy_logger, mock_1d_data):
+    """
+    With two free parameters and one target, many changes cancel the bias of +5.
+    'bvls' returns the one with the smallest relative distance from the reference:
+    relative changes (-1.25, +1.25), i.e. paramA -1.25 and paramB +2.5.
+    """
+    result = _tuner(dummy_logger, mock_1d_data, inc=3.0).optimize(method='bvls')
+
+    assert np.isclose(result.optimal_changes['paramA'], -1.25, atol=1e-8)
+    assert np.isclose(result.optimal_changes['paramB'], 2.5, atol=1e-8)
+    assert np.isclose(result.metrics['score_final'], 0.0, atol=1e-12)
+    assert result.metrics['solver'] == 'bvls'
+    assert result.metrics['bvls_stage'] == 'closed-form'
+    assert result.metrics['targets_rank'] == 1
+    assert result.metrics['nullspace_dim'] == 1
+    assert isinstance(result.metrics['targets_singular_values'], list)
+    assert isinstance(result.metrics['targets_residual'], float)
+
+
+def test_bvls_bounds_active(dummy_logger, mock_1d_data):
+    """With inc = 0.2 the target cannot be reached: both parameters end on their bounds, cost 4.2**2."""
+    result = _tuner(dummy_logger, mock_1d_data, inc=0.2).optimize(method='bvls')
+
+    assert np.isclose(result.optimal_changes['paramA'], -0.2, atol=1e-10)
+    assert np.isclose(result.optimal_changes['paramB'], 0.4, atol=1e-10)
+    assert np.isclose(result.metrics['score_final'], 17.64)
+    assert result.metrics['n_at_bound'] == 2
+
+
+def test_bvls_frozen_parameter(dummy_logger, mock_1d_data):
+    """The same case as test_optimization_convergence, with 'bvls'."""
+    result = _tuner(dummy_logger, mock_1d_data, inc=3.0, frozen={'paramB': "default"}).optimize(method='bvls')
+
+    assert np.isclose(result.optimal_changes['paramA'], -2.5, atol=1e-10)
+    assert result.optimal_changes['paramB'] == 0.0
+    assert np.isclose(result.metrics['score_final'], 0.0, atol=1e-12)
+
+
+def test_bvls_agrees_with_lbfgsb_when_the_minimum_is_unique(dummy_logger, mock_1d_data):
+    """With a penalty the cost has a single minimum: both methods must find it."""
+    direct = _tuner(dummy_logger, mock_1d_data, inc=3.0, penalty=1.0).optimize(method='bvls')
+    lbfgsb = _tuner(dummy_logger, mock_1d_data, inc=3.0, penalty=1.0).optimize(method='L-BFGS-B')
+
+    for p in ('paramA', 'paramB'):
+        assert np.isclose(direct.optimal_changes[p], lbfgsb.optimal_changes[p], rtol=1e-5, atol=1e-6)
+    assert np.isclose(direct.metrics['score_final'], lbfgsb.metrics['score_final'], rtol=1e-9)
+    assert direct.metrics['score_final'] <= lbfgsb.metrics['score_final'] + 1e-12
+    assert direct.metrics['bvls_stage'] == 'unique'
+
+
+def test_bvls_does_not_depend_on_the_seed(dummy_logger, mock_1d_data):
+    first = _tuner(dummy_logger, mock_1d_data, inc=3.0, seed=1).optimize(method='bvls')
+    second = _tuner(dummy_logger, mock_1d_data, inc=3.0, seed=2).optimize(method='bvls')
+
+    assert first.optimal_changes == second.optimal_changes
+
+
+def test_other_methods_do_not_record_solver_metrics(dummy_logger, mock_1d_data):
+    """The metrics of the existing methods are unchanged by the new one."""
+    result = _tuner(dummy_logger, mock_1d_data, inc=3.0, frozen={'paramB': "default"}).optimize(method='L-BFGS-B')
+
+    for key in ('solver', 'bvls_stage', 'targets_residual', 'targets_singular_values', 'targets_rank', 'nullspace_dim'):
+        assert key not in result.metrics

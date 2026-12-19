@@ -13,6 +13,7 @@ from typing import Dict, List, Tuple, Any, Union, Optional, TYPE_CHECKING
 
 from .result import TuningResult
 from .utils import REGION_BOUNDS, normalize_metric, build_targets_1d
+from .nullspace import solve_bvls
 
 
 if TYPE_CHECKING:
@@ -160,13 +161,15 @@ class BaseTuner(ABC):
 
         Args:
             method: The optimization algorithm to use. Supported values: 'L-BFGS-B', 
-                'dual_annealing', 'differential_evolution', 'shgo'.
+                'dual_annealing', 'differential_evolution', 'shgo'. 'bvls' (deterministic
+                bounded least squares) is handled by Tuner1D only.
 
         Returns:
             An array containing the optimal changes found for the free parameters.
 
         Raises:
             ValueError: If an unsupported optimization method is provided.
+            NotImplementedError: If 'bvls' is requested for a tuner that does not provide it.
         """
         self.logger.info(f"Starting Optimization ({method})...")
         
@@ -201,6 +204,8 @@ class BaseTuner(ABC):
             )
         elif method == 'shgo':
             result = optimize.shgo(self._objective_function, self.bounds)
+        elif method == 'bvls':
+            raise NotImplementedError("Method 'bvls' is available for 1D tuning only.")
         else:
             raise ValueError(f"Method {method} not supported.")
             
@@ -220,6 +225,7 @@ class Tuner1D(BaseTuner):
         self.weights_flux = {}
         self.weights_season = {}
         self.weights_region = {}
+        self._solver_info: Optional[Dict[str, Any]] = None   # filled by the 'bvls' method
 
     def _apply_frozen_shift(self) -> None:
         """
@@ -336,6 +342,44 @@ class Tuner1D(BaseTuner):
 
         return total_difference + (param_penalty * self.penalty)
 
+    def run_optimizer(self, method: str = 'dual_annealing') -> np.ndarray:
+        """
+        Executes the minimization of the 1D cost.
+
+        With 'bvls' the cost, a convex quadratic inside the bounds, is minimised exactly by
+        a bounded least-squares solve: no random search, and the seed is not used. If the
+        minimum is not a single point, the parameters closest to their reference values are
+        returned. Any other method is passed to the SciPy optimizers of the base class.
+
+        Args:
+            method: The optimization algorithm to use.
+
+        Returns:
+            An array containing the optimal changes found for the free parameters.
+        """
+        self._solver_info = None
+        if method != 'bvls':
+            return super().run_optimizer(method)
+
+        self.logger.info("Starting Optimization (bvls)...")
+        cur = np.array([self.current_values[p] for p in self.opt_params])
+        ref = np.array([self.ref_params[p] for p in self.opt_params])
+        zero_ref = [p for p, r in zip(self.opt_params, ref) if r == 0]
+        if zero_ref:
+            self.logger.warning(f"Reference value 0 for {', '.join(zero_ref)}: scaled by the current value, "
+                                f"no penalty, kept close to the current value where the targets allow.")
+        changes, info = solve_bvls(self._t_sens[:, self._opt_idx], self._t_diff, self._t_w,
+                                   cur, ref, self.bounds, penalty=self.penalty)
+        self._solver_info = info
+        self.logger.info(f"bvls: deterministic solve, seed not used. Stage: {info['stage']}; "
+                         f"rank of the targets {info['targets_rank']}, "
+                         f"free directions {info['nullspace_dim']}.")
+        if info['stage'] != 'unique':
+            self.logger.info("bvls: several parameter sets give the same cost; the one closest to the "
+                             "reference values was chosen. Earlier drift that does not affect the "
+                             "targets is undone as far as the bounds allow.")
+        return changes
+
     def optimize(self, method: str = 'dual_annealing') -> TuningResult:
         """
         Executes the optimization process for 1D targets.
@@ -378,6 +422,11 @@ class Tuner1D(BaseTuner):
         result.metrics['bounds_around'] = self.bounds_around
         result.metrics['score_init'] = score_init
         result.metrics['score_final'] = score_final
+        if self._solver_info is not None:
+            result.metrics['solver'] = 'bvls'
+            result.metrics['bvls_stage'] = self._solver_info['stage']
+            for key in ('targets_residual', 'targets_singular_values', 'targets_rank', 'nullspace_dim'):
+                result.metrics[key] = self._solver_info[key]
         result.bias_evaluation = bias_evaluation
         
         self.logger.info(f"Optimization finished. Final Global Score: {score_final:.4f}")

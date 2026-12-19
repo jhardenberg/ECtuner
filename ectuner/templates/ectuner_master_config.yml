@@ -34,7 +34,7 @@ args:
   custom_inc:           
     RPRCON: 0.15        
     ENTRORG: 0.15       
-  method: 'dual_annealing'
+  method: 'dual_annealing'  # dual_annealing, differential_evolution, L-BFGS-B, shgo, or bvls (1D only: exact, no seed)
   bounds_around: 'current'  # 'current' (iterative tuning) or 'ref' (default values)
   drift_cap: 0.2.           # optional, e.g. 0.5: max relative distance from reference_parameters
   seed:                     # optional, for reproducible dual_annealing

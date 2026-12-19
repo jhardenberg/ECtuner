@@ -211,7 +211,7 @@ def parse_arguments():
         sp.add_argument('-c', '--config', type=str, required=True, help='YAML config file')
         sp.add_argument('-o', '--output', type=str, help='Output YAML for Script Engine')
         sp.add_argument('-l', '--loglevel', type=str, default='INFO')
-        sp.add_argument('-m', '--method', type=str, default=None, choices=['dual_annealing', 'L-BFGS-B', 'differential_evolution', 'shgo'])
+        sp.add_argument('-m', '--method', type=str, default=None, choices=['dual_annealing', 'L-BFGS-B', 'differential_evolution', 'shgo', 'bvls'])
         sp.add_argument('-p', '--penalty', type=float, help='Penalty weight')
         sp.add_argument('-i', '--inc', type=float, help='Fractional max parameter change')
         sp.add_argument('--seed', type=int, help='Random seed for reproducibility')
