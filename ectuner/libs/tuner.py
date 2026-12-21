@@ -13,6 +13,7 @@ from typing import Dict, List, Tuple, Any, Union, Optional, TYPE_CHECKING
 
 from .result import TuningResult
 from .utils import REGION_BOUNDS, normalize_metric, build_targets_1d
+from .nullspace import solve_bvls, RTOL
 
 
 if TYPE_CHECKING:
@@ -63,6 +64,7 @@ class BaseTuner(ABC):
         self.bounds_around: str = 'current'  # Options: 'ref' or 'current'
         self.drift_cap: Optional[float] = None   
         self.seed: Optional[int] = None
+        self.bvls_rtol: float = RTOL   # 'bvls': relative leverage below which targets count as redundant
 
     def setup_parameters(self, param_dict: Dict[str, float], ref_dict: Dict[str, float], frozen_config: Union[List[str], Dict[str, Any]]) -> None:
         """
@@ -160,13 +162,15 @@ class BaseTuner(ABC):
 
         Args:
             method: The optimization algorithm to use. Supported values: 'L-BFGS-B', 
-                'dual_annealing', 'differential_evolution', 'shgo'.
+                'dual_annealing', 'differential_evolution', 'shgo'. 'bvls' (deterministic
+                bounded least squares) is handled by Tuner1D only.
 
         Returns:
             An array containing the optimal changes found for the free parameters.
 
         Raises:
             ValueError: If an unsupported optimization method is provided.
+            NotImplementedError: If 'bvls' is requested for a tuner that does not provide it.
         """
         self.logger.info(f"Starting Optimization ({method})...")
         
@@ -201,6 +205,8 @@ class BaseTuner(ABC):
             )
         elif method == 'shgo':
             result = optimize.shgo(self._objective_function, self.bounds)
+        elif method == 'bvls':
+            raise NotImplementedError("Method 'bvls' is available for 1D tuning only.")
         else:
             raise ValueError(f"Method {method} not supported.")
             
@@ -220,6 +226,7 @@ class Tuner1D(BaseTuner):
         self.weights_flux = {}
         self.weights_season = {}
         self.weights_region = {}
+        self._solver_info: Optional[Dict[str, Any]] = None   # filled by the 'bvls' method
 
     def _apply_frozen_shift(self) -> None:
         """
@@ -311,7 +318,9 @@ class Tuner1D(BaseTuner):
             raise ValueError("No valid 1D target: check weights / targets in the config.")
         self._t_keys = keys
         self._t_diff = np.asarray(diffs, dtype=float)
-        self._t_w = np.asarray(weights, dtype=float)
+        # A negative weight marks a target to hold exactly; its size is the weight in the cost
+        self._t_exact = np.asarray(weights, dtype=float) < 0
+        self._t_w = np.abs(np.asarray(weights, dtype=float))
         self._t_sens = np.asarray(rows, dtype=float).reshape(len(keys), len(self.params_names))
         self._opt_idx = np.array([self.params_names.index(p) for p in self.opt_params], dtype=int)
 
@@ -319,6 +328,7 @@ class Tuner1D(BaseTuner):
         """
         Calculates the scalar cost function: sum over the targets of
         weight * (bias + predicted change)**2, plus the parameter penalty.
+        Targets held exactly (negative weight) count with the size of their weight.
         """
         c = np.zeros(len(self.params_names))          # frozen parameters: no change
         c[self._opt_idx] = changes
@@ -335,6 +345,87 @@ class Tuner1D(BaseTuner):
                 param_penalty += ((ref_val - new_val) / ref_val) ** 2
 
         return total_difference + (param_penalty * self.penalty)
+
+    def run_optimizer(self, method: str = 'dual_annealing') -> np.ndarray:
+        """
+        Executes the minimization of the 1D cost.
+
+        With 'bvls' the cost, a convex quadratic inside the bounds, is minimised exactly by
+        a bounded least-squares solve: no random search, and the seed is not used. If the
+        minimum is not a single point, the parameters closest to their reference values are
+        returned. Any other method is passed to the SciPy optimizers of the base class.
+
+        Targets with a negative weight are held exactly: 'bvls' brings them to zero first
+        (level 1) and minimises the rest of the cost only along the parameter changes that
+        leave them unchanged (level 2). The other methods cannot do this.
+
+        Args:
+            method: The optimization algorithm to use.
+
+        Returns:
+            An array containing the optimal changes found for the free parameters.
+
+        Raises:
+            ValueError: If a target has a negative weight and the method is not 'bvls'.
+        """
+        self._solver_info = None
+        exact_keys = [k for k, e in zip(self._t_keys, self._t_exact) if e]
+        if method != 'bvls':
+            if exact_keys:
+                names = ', '.join(' | '.join(k) for k in exact_keys)
+                raise ValueError(f"Negative weights (targets held exactly: {names}) need method 'bvls', "
+                                 f"not '{method}'. Use a positive weight or set method: 'bvls'.")
+            return super().run_optimizer(method)
+
+        self.logger.info("Starting Optimization (bvls)...")
+        cur = np.array([self.current_values[p] for p in self.opt_params])
+        ref = np.array([self.ref_params[p] for p in self.opt_params])
+        zero_ref = [p for p, r in zip(self.opt_params, ref) if r == 0]
+        if zero_ref:
+            self.logger.warning(f"Reference value 0 for {', '.join(zero_ref)}: scaled by the current value, "
+                                f"no penalty, kept close to the current value where the targets allow.")
+        if exact_keys:
+            self.logger.info(f"bvls: {len(exact_keys)} target(s) held exactly (level 1): "
+                             + ', '.join(' | '.join(k) for k in exact_keys))
+        changes, info = solve_bvls(self._t_sens[:, self._opt_idx], self._t_diff, self._t_w,
+                                   cur, ref, self.bounds, penalty=self.penalty, exact=self._t_exact,
+                                   rtol=self.bvls_rtol)
+        self._solver_info = info
+        info['bvls_rtol'] = info.pop('rtol')
+        dropped = info.pop('dropped', [])
+        if dropped:
+            # Nearly redundant targets: said in terms of the targets, for the log and the outputs
+            info['dropped_targets'] = [
+                {'level': d['level'], 'relative_leverage': d['relative_leverage'],
+                 'combination': ', '.join(f"{c:+.2f} x [{' | '.join(self._t_keys[t])}]"
+                                          for t, c in zip(d['targets'], d['coefficients']))}
+                for d in dropped]
+            for d in info['dropped_targets']:
+                self.logger.warning(
+                    f"bvls: nearly redundant targets. This combination of biases has a relative leverage of "
+                    f"{d['relative_leverage']:.1e}, below bvls_rtol = {self.bvls_rtol:g}, and is not controlled "
+                    f"separately{' from the targets held exactly' if d['level'] == 2 and exact_keys else ''}: "
+                    f"{d['combination']}. Give a weight of 0 to a target that follows from the "
+                    f"others (for instance net_toa when rsnt and rlnt are targets), or lower args.bvls_rtol "
+                    f"to control it.")
+        if exact_keys:
+            info['exact_targets'] = [' | '.join(k) for k in exact_keys]
+            left = self._t_diff + self._t_sens[:, self._opt_idx] @ changes
+            missed = [f"{' | '.join(k)}: {r:+.4f}" for k, r, e in zip(self._t_keys, left, self._t_exact)
+                      if e and abs(r) > 1e-6]
+            if missed:
+                self.logger.warning("bvls: the bounds do not allow these targets to be met exactly; they are held "
+                                    "at the closest values reached. Remaining bias: " + '; '.join(missed))
+            self.logger.info(f"bvls: {info['exact_nullspace_dim']} parameter directions leave the exact targets "
+                             f"unchanged and are used for the other targets.")
+        self.logger.info(f"bvls: deterministic solve, seed not used. Stage: {info['stage']}; "
+                         f"rank of the targets {info['targets_rank']}, "
+                         f"free directions {info['nullspace_dim']}.")
+        if info['stage'] != 'unique':
+            self.logger.info("bvls: several parameter sets give the same cost; the one closest to the "
+                             "reference values was chosen. Earlier drift that does not affect the "
+                             "targets is undone as far as the bounds allow.")
+        return changes
 
     def optimize(self, method: str = 'dual_annealing') -> TuningResult:
         """
@@ -378,6 +469,14 @@ class Tuner1D(BaseTuner):
         result.metrics['bounds_around'] = self.bounds_around
         result.metrics['score_init'] = score_init
         result.metrics['score_final'] = score_final
+        if self._solver_info is not None:
+            result.metrics['solver'] = 'bvls'
+            result.metrics['bvls_stage'] = self._solver_info['stage']
+            for key in ('bvls_rtol', 'dropped_targets',
+                        'targets_residual', 'targets_singular_values', 'targets_rank', 'nullspace_dim',
+                        'exact_targets', 'exact_residual', 'exact_rank', 'exact_nullspace_dim'):
+                if key in self._solver_info:
+                    result.metrics[key] = self._solver_info[key]
         result.bias_evaluation = bias_evaluation
         
         self.logger.info(f"Optimization finished. Final Global Score: {score_final:.4f}")
@@ -432,7 +531,7 @@ class Tuner1D(BaseTuner):
                         'status': 'IMPROVED' if abs(bias_final) < abs(bias_init) else 'WORSENED'
                     }
                     
-                    if combined_weight > 0:
+                    if combined_weight != 0:
                         evaluation['targets'].append(row_data)
                     else:
                         evaluation['diagnostics'].append(row_data)
@@ -527,6 +626,10 @@ class Tuner2D(BaseTuner):
 
         self.weights_flux = {k: float(v) for k, v in weights_flux.items()}
         self.weights_region = {k: float(v) for k, v in weights_region.items()}
+        negative = [k for k, v in self.weights_flux.items() if v < 0]
+        if negative:
+            raise NotImplementedError(f"Negative weights (targets held exactly: {negative}) are only "
+                                      f"supported in 1D tuning.")
         self.target_vars = list(bias_maps.keys())
 
         self._apply_frozen_shift()

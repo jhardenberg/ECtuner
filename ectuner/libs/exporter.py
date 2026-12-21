@@ -109,6 +109,8 @@ def _print_bias_table(logger: Any, data: List[Dict[str, Any]]) -> None:
             f"{r['variable']:<12} | {r['season']:<6} | {r['region']:<12} | "
             f"{r['weight']:<6.2f} | {r['bias_init']:>10.3f} -> {color}{r['bias_final']:>10.3f}{reset} | {r['status']}"
         )
+    if any(r['weight'] < 0 for r in data):
+        logger.info("Negative weight: target held exactly.")
 
 
 def save_model_yaml(result: 'TuningResult', filepath: str, parameter_group_config: Dict[str, List[str]], weights_flux: Dict[str, float], weights_region: Dict[str, float]) -> None:
@@ -160,6 +162,19 @@ def save_model_yaml(result: 'TuningResult', filepath: str, parameter_group_confi
            f"drift_max: {_fmt(result.metrics.get('drift_max'), '.1%')} | "
            f"n_at_bound: {result.metrics.get('n_at_bound')}\n")
         
+        if result.metrics.get('solver'):
+            f.write(f"# solver: {result.metrics.get('solver')} | stage: {result.metrics.get('bvls_stage')} | "
+                    f"targets_rank: {result.metrics.get('targets_rank')} | "
+                    f"nullspace_dim: {result.metrics.get('nullspace_dim')}\n")
+            if result.metrics.get('exact_targets'):
+                f.write(f"# targets held exactly: {'; '.join(result.metrics['exact_targets'])} | "
+                        f"exact_residual: {result.metrics.get('exact_residual'):.2e} | "
+                        f"directions left for the other targets: {result.metrics.get('exact_nullspace_dim')}\n")
+            for d in result.metrics.get('dropped_targets') or []:
+                f.write(f"# nearly redundant targets, not controlled separately (relative leverage "
+                        f"{d['relative_leverage']:.1e} < bvls_rtol {result.metrics.get('bvls_rtol'):g}): "
+                        f"{d['combination']}\n")
+
         f.write("# weights (flux):\n")
         for k, v in weights_flux.items():
             f.write(f"#   {k}: {v}\n")
@@ -168,7 +183,7 @@ def save_model_yaml(result: 'TuningResult', filepath: str, parameter_group_confi
         if targets:
             f.write("# targets (variable | season | region: weight):\n")
             for (v, s, r), w in targets.items():
-                f.write(f"#   {v} | {s} | {r}: {w:g}\n")
+                f.write(f"#   {v} | {s} | {r}: {w:g}{' (held exactly)' if w < 0 else ''}\n")
         else:
             f.write("# weights (flux):\n")
             for k, v in weights_flux.items():

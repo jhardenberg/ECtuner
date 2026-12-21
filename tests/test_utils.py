@@ -90,3 +90,42 @@ def test_compute_derived_flux():
     # Unrecognized flux should raise ValueError
     with pytest.raises(ValueError, match="no physical formula defined"):
         compute_derived_flux(ds, 'unknown_magic_flux')
+
+def _sensitivity_for_targets():
+    regions = {'Global': [1.0, 0.0], 'Tropical': [1.0, 0.0]}
+    return {'paramA': {'net_toa': {'ALL': dict(regions), 'DJF': dict(regions)},
+                       'rsnt': {'ALL': dict(regions), 'DJF': dict(regions)}}}
+
+
+def test_build_targets_keeps_negative_variable_weights():
+    """A negative variable weight is a target held exactly; zero is still a diagnostic."""
+    from ectuner.libs.utils import build_targets_1d
+
+    targets, _ = build_targets_1d(_sensitivity_for_targets(), None,
+                                  {'net_toa': -50.0, 'rsnt': 5.0}, {'ALL': 1.0, 'DJF': 0.0},
+                                  {'Global': 1.0, 'Tropical': 0.0})
+    assert targets == {('net_toa', 'ALL', 'Global'): -50.0, ('rsnt', 'ALL', 'Global'): 5.0}
+
+    targets, _ = build_targets_1d(_sensitivity_for_targets(), None,
+                                  {'net_toa': 0.0, 'rsnt': 5.0}, {'ALL': 1.0}, {'Global': 1.0})
+    assert targets == {('rsnt', 'ALL', 'Global'): 5.0}
+
+
+def test_build_targets_explicit_list_with_negative_weight():
+    from ectuner.libs.utils import build_targets_1d
+
+    explicit = [{'variable': 'net_toa', 'region': 'Global', 'weight': -2.0},
+                {'variable': 'rsnt', 'region': 'Tropical', 'season': 'DJF', 'weight': 0.5},
+                {'variable': 'rsnt', 'region': 'Global', 'weight': 0.0}]
+    targets, _ = build_targets_1d(_sensitivity_for_targets(), explicit, {}, {}, {})
+    assert targets == {('net_toa', 'ALL', 'Global'): -2.0, ('rsnt', 'DJF', 'Tropical'): 0.5}
+
+
+def test_build_targets_rejects_negative_season_or_region_weights():
+    """With the product form two negative weights would give a positive one."""
+    from ectuner.libs.utils import build_targets_1d
+
+    with pytest.raises(ValueError, match="weights_season"):
+        build_targets_1d(_sensitivity_for_targets(), None, {'net_toa': 1.0}, {'ALL': -1.0}, {'Global': 1.0})
+    with pytest.raises(ValueError, match="weights_region"):
+        build_targets_1d(_sensitivity_for_targets(), None, {'net_toa': -1.0}, {'ALL': 1.0}, {'Global': -1.0})

@@ -48,9 +48,9 @@ ectuner 2d -c config.yaml -o output/tuned_{exp}.yml -t tag {exp} 1990 2000
 * `-c, --config`: path to the master YAML configuration.
 * `-p, --penalty`: (Default: 0) sets the weight for the penalty term. Higher values keep the new parameters closer to the OIFS defaults to avoid physically unrealistic solutions.
 * `-i, --inc`: (Default: 0.2) the maximum allowed fractional change of a parameter in one step, around the centre set by `bounds_around` in the configuration.
-* `-m, --method`: optimization algorithm (default: config value, `dual_annealing` if missing). `differential_evolution`, `L-BFGS-B` and `shgo` are also supported.
+* `-m, --method`: optimization algorithm (default: config value, `dual_annealing` if missing). `differential_evolution`, `L-BFGS-B` and `shgo` are also supported, and `bvls` in 1D mode (exact and deterministic, and required for targets held exactly with a negative weight; see the configuration page).
 * `-o, --output`: specifies the path to save the suggested tuning as a YAML file.
-* `--seed`: random seed, for reproducible runs with the stochastic optimizers.
+* `--seed`: random seed, for reproducible runs with the stochastic optimizers. Not used by `bvls`.
 * `-t, --output_tag`: tag used in the names of the outputs.
 * `--logfile`: explicit path of the log file.
 

@@ -100,6 +100,8 @@ def run_1d_tuning(config: Config, logger: logging.Logger) -> TuningResult:
     tuner.bounds_around = config.get('args.bounds_around', 'current')
     tuner.drift_cap = config.get('args.drift_cap', None)
     tuner.seed = config.get('args.seed')
+    if config.get('args.bvls_rtol') is not None:
+        tuner.bvls_rtol = float(config.get('args.bvls_rtol'))
 
     tuner.setup_parameters(current_values, ref_params, frozen_config)
     tuner.prepare_data(sensitivity, difference, reference, weights_flux, weights_season, weights_region,
@@ -166,6 +168,8 @@ def run_2d_tuning(config: Config, logger: logging.Logger) -> TuningResult:
         logger.info(f"Frozen parameters (keeping manual tuning): {', '.join(frozen_config.keys())}")
     tuner.drift_cap = config.get('args.drift_cap', None)
     tuner.seed = config.get('args.seed')
+    if config.get('args.bvls_rtol') is not None:
+        tuner.bvls_rtol = float(config.get('args.bvls_rtol'))
         
     tuner.setup_parameters(current_values, ref_params, frozen_config)
     #tuner.prepare_data(bias_maps, ref_maps, ds_sens, mask_2d, weights_flux, weights_region, noise_maps)
@@ -211,7 +215,7 @@ def parse_arguments():
         sp.add_argument('-c', '--config', type=str, required=True, help='YAML config file')
         sp.add_argument('-o', '--output', type=str, help='Output YAML for Script Engine')
         sp.add_argument('-l', '--loglevel', type=str, default='INFO')
-        sp.add_argument('-m', '--method', type=str, default=None, choices=['dual_annealing', 'L-BFGS-B', 'differential_evolution', 'shgo'])
+        sp.add_argument('-m', '--method', type=str, default=None, choices=['dual_annealing', 'L-BFGS-B', 'differential_evolution', 'shgo', 'bvls'])
         sp.add_argument('-p', '--penalty', type=float, help='Penalty weight')
         sp.add_argument('-i', '--inc', type=float, help='Fractional max parameter change')
         sp.add_argument('--seed', type=int, help='Random seed for reproducibility')

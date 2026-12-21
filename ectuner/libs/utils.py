@@ -135,7 +135,7 @@ def apply_temperature_correction(
 
     Raises:
         ValueError: If a slope is missing or NaN for a variable/season/region 
-            combination that possesses a combined weight strictly greater than 0.
+            combination that possesses a combined weight different from 0.
     """
     warnings_list = []
     corrected = copy.deepcopy(reference)
@@ -157,11 +157,11 @@ def apply_temperature_correction(
                 slope = slopes.get(var, {}).get(season, {}).get(region)
 
                 if slope is None or (isinstance(slope, float) and math.isnan(slope)):
-                    if combined_weight > 0.0:
+                    if combined_weight != 0.0:
                         raise ValueError(
                             f"Slope missing or NaN for '{var}', season '{season}', "
                             f"region '{region}', but its combined weight is "
-                            f"{combined_weight} (> 0)."
+                            f"{combined_weight} (not 0)."
                         )
                     else:
                         slope = 0.0  # Safe fallback for ignored regions
@@ -457,6 +457,8 @@ def build_targets_1d(
     Builds the list of 1D targets {(variable, season, region): weight}.
 
     Each target is a separate term of the 1D cost, weight * (bias + predicted change)**2.
+    A negative weight marks a target to hold exactly (method 'bvls' only): it is solved
+    first and kept, and the size of the weight is used only among such targets.
 
     With ``targets`` (list of dicts with keys 'variable', 'region', optional 'season'
     (default 'ALL') and 'weight' (default 1)) every target has its own weight. Otherwise the
@@ -469,10 +471,12 @@ def build_targets_1d(
         weights_flux, weights_season, weights_region: Weights of the product form.
 
     Returns:
-        The targets with weight > 0, and a list of warning messages.
+        The targets with a weight different from 0 (negative: held exactly), and a list of
+        warning messages.
 
     Raises:
-        ValueError: If an explicit target is malformed, duplicated or not in the sensitivity file.
+        ValueError: If an explicit target is malformed, duplicated or not in the sensitivity
+            file, or if a season or region weight is negative.
     """
     available = sensitivity[next(iter(sensitivity))]       # variable -> season -> region -> slope
     out: Dict[Target, float] = {}
@@ -481,7 +485,7 @@ def build_targets_1d(
     if targets:
         if targets:
             ignored = [k for d in (weights_flux or {}, weights_season or {}, weights_region or {})
-                       for k, w in d.items() if float(w) > 0]
+                       for k, w in d.items() if float(w) != 0]
         if ignored:
             notes.append(f"'targets' is set: weights / weights_season / weights_region are ignored "
                          f"(non-zero entries: {ignored})")
@@ -490,7 +494,7 @@ def build_targets_1d(
                 raise ValueError(f"targets[{i}] needs 'variable' and 'region': {dict(t)}")
             key = (str(t['variable']), str(t.get('season', 'ALL')), str(t['region']))
             w = float(t.get('weight', 1.0))
-            if w <= 0:
+            if w == 0:
                 continue
             v, s, r = key
             if r not in available.get(v, {}).get(s, {}):
@@ -505,9 +509,16 @@ def build_targets_1d(
     weights_flux = weights_flux or {}
     weights_season = weights_season or {}
     weights_region = weights_region or {}
+    # Only a variable weight can be negative (target held exactly): with the product form a
+    # negative season or region weight would change the meaning of the sign.
+    for kind, weights in (('weights_season', weights_season), ('weights_region', weights_region)):
+        negative = [k for k, w in weights.items() if float(w) < 0]
+        if negative:
+            raise ValueError(f"{kind} cannot be negative ({negative}): to hold a target exactly, "
+                             f"give the negative weight to the variable in 'weights'.")
     for v, seasons in available.items():
         wf = float(weights_flux.get(v, 0.0))
-        if wf <= 0:
+        if wf == 0:
             continue
         for s, regions in seasons.items():
             ws = float(weights_season.get(s, 0.0))
@@ -515,7 +526,7 @@ def build_targets_1d(
                 continue
             for r in regions:
                 w = wf * ws * float(weights_region.get(r, 0.0))
-                if w > 0:
+                if w != 0:
                     out[(v, s, r)] = w
     # Weighted names that match nothing in the sensitivity file would be silently ignored
     seasons_all = {s for seas in available.values() for s in seas}
@@ -523,7 +534,7 @@ def build_targets_1d(
     for kind, weights, names in (('variables', weights_flux, set(available)),
                                  ('seasons', weights_season, seasons_all),
                                  ('regions', weights_region, regions_all)):
-        missing = [k for k, w in weights.items() if float(w) > 0 and k not in names]
+        missing = [k for k, w in weights.items() if float(w) != 0 and k not in names]
         if missing:
             notes.append(f"Weighted {kind} not in the sensitivity file (ignored): {missing}. "
                          f"Available: {sorted(names)}")
@@ -534,7 +545,7 @@ def log_targets_1d(targets: Dict[Target, float], logger) -> None:
     """Logs the 1D targets and flags overlapping regions of the same variable and season."""
     logger.info(f"1D targets ({len(targets)}): variable | season | region | weight")
     for (v, s, r), w in targets.items():
-        logger.info(f"   {v:<10} | {s:<6} | {r:<15} | {w:g}")
+        logger.info(f"   {v:<10} | {s:<6} | {r:<15} | {w:g}{' (held exactly)' if w < 0 else ''}")
     groups: Dict[Tuple[str, str], List[str]] = {}
     for v, s, r in targets:
         groups.setdefault((v, s), []).append(r)
