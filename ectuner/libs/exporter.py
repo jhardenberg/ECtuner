@@ -170,6 +170,10 @@ def save_model_yaml(result: 'TuningResult', filepath: str, parameter_group_confi
                 f.write(f"# targets held exactly: {'; '.join(result.metrics['exact_targets'])} | "
                         f"exact_residual: {result.metrics.get('exact_residual'):.2e} | "
                         f"directions left for the other targets: {result.metrics.get('exact_nullspace_dim')}\n")
+            for d in result.metrics.get('dropped_targets') or []:
+                f.write(f"# nearly redundant targets, not controlled separately (relative leverage "
+                        f"{d['relative_leverage']:.1e} < bvls_rtol {result.metrics.get('bvls_rtol'):g}): "
+                        f"{d['combination']}\n")
 
         f.write("# weights (flux):\n")
         for k, v in weights_flux.items():

@@ -229,6 +229,57 @@ def test_negative_weight_with_a_second_target(dummy_logger):
     assert abs(biases['rsnt']) > 0.1
 
 
+def _toa_data(weights_flux, mismatch=1e-5):
+    """net_toa, rsnt and rlnt with net_toa = rsnt + rlnt up to a small mismatch in the slopes."""
+    sw, lw = {'paramA': 2.0, 'paramB': -1.0, 'paramC': 0.5}, {'paramA': 0.5, 'paramB': 1.5, 'paramC': -1.0}
+    net = {p: (sw[p] + lw[p]) * (1 + mismatch * k) for p, k in zip(sw, (1.0, -1.0, 0.5))}
+    slopes = {'net_toa': net, 'rsnt': sw, 'rlnt': lw}
+    return {
+        'current_values': {'paramA': 1.0, 'paramB': 2.0, 'paramC': 4.0},
+        'ref_params': {'paramA': 1.0, 'paramB': 2.0, 'paramC': 4.0},
+        'difference': {v: {'ALL': {'Global': b}} for v, b in (('net_toa', 1.0), ('rsnt', 3.0), ('rlnt', -2.0))},
+        'sensitivity': {p: {v: {'ALL': {'Global': [slopes[v][p], 0.0]}} for v in slopes} for p in sw},
+        'reference': {v: {'ALL': {'Global': r}} for v, r in (('net_toa', 1.0), ('rsnt', 240.0), ('rlnt', -239.0))},
+        'weights_flux': weights_flux,
+        'weights_season': {'ALL': 1.0},
+        'weights_region': {'Global': 1.0},
+    }
+
+
+def test_nearly_redundant_targets_are_logged_and_recorded(caplog):
+    """net_toa, rsnt and rlnt all weighted: a warning names the combination that is not controlled."""
+    import logging
+    logger = logging.getLogger('test_bvls_rtol')
+    logger.setLevel(logging.WARNING)
+    with caplog.at_level(logging.WARNING, logger='test_bvls_rtol'):
+        result = _tuner(logger, _toa_data({'net_toa': 50.0, 'rsnt': 10.0, 'rlnt': 10.0}), inc=3.0).optimize(method='bvls')
+    assert result.metrics['bvls_rtol'] == 1e-4 and result.metrics['targets_rank'] == 2
+    dropped = result.metrics['dropped_targets']
+    assert len(dropped) == 1 and isinstance(dropped[0]['relative_leverage'], float)
+    for name in ('net_toa | ALL | Global', 'rsnt | ALL | Global', 'rlnt | ALL | Global'):
+        assert name in dropped[0]['combination']
+    warnings = [r.getMessage() for r in caplog.records if 'nearly redundant' in r.getMessage()]
+    assert len(warnings) == 1 and 'net_toa' in warnings[0] and 'bvls_rtol' in warnings[0]
+
+    # the same tuning as with rsnt and rlnt alone, which gives no warning
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger='test_bvls_rtol'):
+        parts = _tuner(logger, _toa_data({'net_toa': 0.0, 'rsnt': 10.0, 'rlnt': 10.0}), inc=3.0).optimize(method='bvls')
+    assert not [r for r in caplog.records if 'nearly redundant' in r.getMessage()]
+    assert 'dropped_targets' not in parts.metrics
+    for p in ('paramA', 'paramB', 'paramC'):
+        assert np.isclose(result.optimal_changes[p], parts.optimal_changes[p], atol=1e-4)
+
+
+def test_bvls_rtol_can_be_set(dummy_logger):
+    """With a lower bvls_rtol the third direction is kept: three independent targets, nothing reported."""
+    tuner = _tuner(dummy_logger, _toa_data({'net_toa': 50.0, 'rsnt': 10.0, 'rlnt': 10.0}), inc=3.0)
+    tuner.bvls_rtol = 1e-8
+    result = tuner.optimize(method='bvls')
+    assert result.metrics['bvls_rtol'] == 1e-8 and result.metrics['targets_rank'] == 3
+    assert 'dropped_targets' not in result.metrics
+
+
 def test_negative_weight_needs_bvls(dummy_logger, mock_1d_data):
     """The other methods cannot hold a target exactly: they must refuse, not ignore the target."""
     import pytest

@@ -106,6 +106,73 @@ def test_redundant_targets():
     assert info['targets_rank'] == info2['targets_rank'] == 2
     assert info2['nullspace_dim'] == 14
     assert np.allclose(c2 / ref, c / ref, atol=1e-8)
+    assert 'dropped' not in info2                    # exact redundancy is not reported
+
+
+def nearly_redundant_problem(mismatch=2e-5):
+    """
+    Three targets as net_toa, rsnt and rlnt in the sensitivity files: the slopes of the first
+    are the sum of the other two up to a small relative mismatch, and so are the biases.
+    """
+    S2, _, _, cur, ref, bounds = random_problem(2, 0.5)
+    cur = ref.copy()
+    bounds = [(-0.5 * r, 0.5 * r) for r in ref]
+    rng = np.random.default_rng(5)
+    S_net = (S2[0] + S2[1]) * (1 + mismatch * rng.uniform(-1, 1, len(ref)))
+    S = np.vstack([S_net, S2])
+    diff = np.array([1.0, 3.0, -2.0])
+    return S, diff, cur, ref, bounds
+
+
+def test_nearly_redundant_targets_are_merged_and_reported():
+    """
+    net_toa is almost rsnt + rlnt: with the default rtol the three count as two, the result
+    is that of rsnt and rlnt alone, and the combination given up is reported.
+    """
+    S, diff, cur, ref, bounds = nearly_redundant_problem()
+    w = np.array([50.0, 10.0, 10.0])
+    c, info = solve_bvls(S, diff, w, cur, ref, bounds)
+    c2, _ = solve_bvls(S[1:], diff[1:], w[1:], cur, ref, bounds)
+    assert info['rtol'] == 1e-4 and info['targets_rank'] == 2
+    assert np.allclose(c / ref, c2 / ref, atol=1e-4)
+    assert np.all(np.abs(diff + S @ c) < 1e-3)
+
+    assert len(info['dropped']) == 1
+    d = info['dropped'][0]
+    assert d['level'] == 2 and d['targets'] == [0, 1, 2] and 1e-12 < d['relative_leverage'] < 1e-4
+    assert np.allclose(d['coefficients'], [1.0, -1.0, -1.0], atol=0.02)      # net_toa - rsnt - rlnt
+
+    # a lower rtol keeps the third direction: nothing is reported, the parameters move to close
+    # the mismatch and end further from the reference
+    c_low, low = solve_bvls(S, diff, w, cur, ref, bounds, rtol=1e-7)
+    assert low['targets_rank'] == 3 and 'dropped' not in low
+    assert np.max(np.abs(c_low - c) / ref) > 1e-3
+    assert np.linalg.norm(c_low / ref) > np.linalg.norm(c / ref)
+
+
+def test_holding_the_sum_or_its_two_parts_gives_the_same_parameters():
+    """net_toa held with rsnt and rlnt weighted, or rsnt and rlnt held: the same tuning (no penalty)."""
+    S, diff, cur, ref, bounds = nearly_redundant_problem()
+    c_net, info = solve_bvls(S, diff, np.array([50.0, 10.0, 10.0]), cur, ref, bounds,
+                             exact=[True, False, False])
+    c_parts, _ = solve_bvls(S[1:], diff[1:], np.array([10.0, 10.0]), cur, ref, bounds, exact=[True, True])
+    assert np.allclose(c_net / ref, c_parts / ref, atol=1e-4)
+    # with net_toa held, what is given up at level 2 is rsnt + rlnt
+    d = info['dropped'][0]
+    assert d['level'] == 2 and d['targets'] == [1, 2]
+    assert np.allclose(d['coefficients'], [1.0, 1.0], atol=0.02)
+
+
+def test_target_with_a_negligible_weight_is_reported():
+    """rtol is relative to the strongest target: one with a far smaller weight falls below it."""
+    S, diff, _, cur, ref, bounds = random_problem(2, 0.5)
+    c, info = solve_bvls(S, diff, np.array([1e10, 1.0]), cur, ref, bounds)
+    assert info['targets_rank'] == 1
+    # what is given up is the second target, net of the part that moves with the first
+    d, = info['dropped']
+    assert d['targets'][-1] == 1 and abs(d['coefficients'][-1]) == 1.0
+    c_low, low = solve_bvls(S, diff, np.array([1e10, 1.0]), cur, ref, bounds, rtol=1e-9)
+    assert low['targets_rank'] == 2 and 'dropped' not in low
 
 
 def test_reference_equal_to_zero():
@@ -135,6 +202,9 @@ def test_parameter_without_room():
 def test_invalid_input():
     with pytest.raises(ValueError):
         solve_bvls(S_MOCK, DIFF_MOCK, np.array([-1.0]), CUR_MOCK, REF_MOCK, [(-3, 3), (-6, 6)])
+    for rtol in (0.0, 1.0, -1e-4):
+        with pytest.raises(ValueError, match="rtol"):
+            solve_bvls(S_MOCK, DIFF_MOCK, W_MOCK, CUR_MOCK, REF_MOCK, [(-3, 3), (-6, 6)], rtol=rtol)
     with pytest.raises(ValueError):
         solve_bvls(S_MOCK, DIFF_MOCK, W_MOCK, CUR_MOCK, REF_MOCK, [(-3, 3)])
     with pytest.raises(ValueError):
@@ -163,9 +233,11 @@ def test_exact_target_is_met_and_the_rest_is_minimised():
     assert info['exact_residual'] < 1e-10
     assert info['exact_rank'] == 1 and info['exact_nullspace_dim'] == 15
 
+    # With such a weight the other targets and the penalty are far below the default rtol,
+    # which is relative to the strongest target: the comparison run needs a lower one
     w_big = w.copy()
     w_big[0] = 1e9
-    c_big, _ = solve_bvls(S, diff, w_big, cur, ref, bounds, penalty=5.0)
+    c_big, _ = solve_bvls(S, diff, w_big, cur, ref, bounds, penalty=5.0, rtol=1e-9)
     assert np.allclose(c / ref, c_big / ref, atol=1e-5)
 
 

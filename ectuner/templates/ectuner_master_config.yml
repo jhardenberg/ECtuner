@@ -38,6 +38,8 @@ args:
   bounds_around: 'current'  # 'current' (iterative tuning) or 'ref' (default values)
   drift_cap: 0.2.           # optional, e.g. 0.5: max relative distance from reference_parameters
   seed:                     # optional, for reproducible dual_annealing
+  bvls_rtol: 1.0e-4         # optional, 'bvls' only: combinations of targets with a relative leverage below this
+                            # count as redundant (e.g. net_toa next to rsnt and rlnt) and are reported in the log
   
   # 1D Specific Args
   model_imbalance: 
@@ -113,6 +115,7 @@ parameter_group: # Parameter grouping for SE output
 # A negative weight (here or in 'weights') holds the target exactly: it is solved first, and the
 # other targets and the penalty use only the parameter changes that leave it unchanged.
 
+# net_toa = rsnt + rlnt: weight two of the three, not all of them (with 'bvls' the third is ignored, with a warning).
 weights:             # > 0: target; 0: diagnostic only; < 0: target held exactly (1D, method 'bvls' only)
   net_toa: 1.0
   rsnt: 0.0 

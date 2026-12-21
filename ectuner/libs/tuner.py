@@ -13,7 +13,7 @@ from typing import Dict, List, Tuple, Any, Union, Optional, TYPE_CHECKING
 
 from .result import TuningResult
 from .utils import REGION_BOUNDS, normalize_metric, build_targets_1d
-from .nullspace import solve_bvls
+from .nullspace import solve_bvls, RTOL
 
 
 if TYPE_CHECKING:
@@ -64,6 +64,7 @@ class BaseTuner(ABC):
         self.bounds_around: str = 'current'  # Options: 'ref' or 'current'
         self.drift_cap: Optional[float] = None   
         self.seed: Optional[int] = None
+        self.bvls_rtol: float = RTOL   # 'bvls': relative leverage below which targets count as redundant
 
     def setup_parameters(self, param_dict: Dict[str, float], ref_dict: Dict[str, float], frozen_config: Union[List[str], Dict[str, Any]]) -> None:
         """
@@ -387,8 +388,26 @@ class Tuner1D(BaseTuner):
             self.logger.info(f"bvls: {len(exact_keys)} target(s) held exactly (level 1): "
                              + ', '.join(' | '.join(k) for k in exact_keys))
         changes, info = solve_bvls(self._t_sens[:, self._opt_idx], self._t_diff, self._t_w,
-                                   cur, ref, self.bounds, penalty=self.penalty, exact=self._t_exact)
+                                   cur, ref, self.bounds, penalty=self.penalty, exact=self._t_exact,
+                                   rtol=self.bvls_rtol)
         self._solver_info = info
+        info['bvls_rtol'] = info.pop('rtol')
+        dropped = info.pop('dropped', [])
+        if dropped:
+            # Nearly redundant targets: said in terms of the targets, for the log and the outputs
+            info['dropped_targets'] = [
+                {'level': d['level'], 'relative_leverage': d['relative_leverage'],
+                 'combination': ', '.join(f"{c:+.2f} x [{' | '.join(self._t_keys[t])}]"
+                                          for t, c in zip(d['targets'], d['coefficients']))}
+                for d in dropped]
+            for d in info['dropped_targets']:
+                self.logger.warning(
+                    f"bvls: nearly redundant targets. This combination of biases has a relative leverage of "
+                    f"{d['relative_leverage']:.1e}, below bvls_rtol = {self.bvls_rtol:g}, and is not controlled "
+                    f"separately{' from the targets held exactly' if d['level'] == 2 and exact_keys else ''}: "
+                    f"{d['combination']}. Give a weight of 0 to a target that follows from the "
+                    f"others (for instance net_toa when rsnt and rlnt are targets), or lower args.bvls_rtol "
+                    f"to control it.")
         if exact_keys:
             info['exact_targets'] = [' | '.join(k) for k in exact_keys]
             left = self._t_diff + self._t_sens[:, self._opt_idx] @ changes
@@ -453,7 +472,8 @@ class Tuner1D(BaseTuner):
         if self._solver_info is not None:
             result.metrics['solver'] = 'bvls'
             result.metrics['bvls_stage'] = self._solver_info['stage']
-            for key in ('targets_residual', 'targets_singular_values', 'targets_rank', 'nullspace_dim',
+            for key in ('bvls_rtol', 'dropped_targets',
+                        'targets_residual', 'targets_singular_values', 'targets_rank', 'nullspace_dim',
                         'exact_targets', 'exact_residual', 'exact_rank', 'exact_nullspace_dim'):
                 if key in self._solver_info:
                     result.metrics[key] = self._solver_info[key]

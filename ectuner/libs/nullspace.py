@@ -15,16 +15,18 @@ unchanged (level 2), i.e. in their null space.
 Pure NumPy / SciPy: no logger and no configuration object, so that the functions can be
 reused outside the tuner classes.
 """
-from typing import Any, Dict, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 from scipy.optimize import lsq_linear
 
-RTOL = 1e-6     # singular values below RTOL * (largest one) are treated as zero
+RTOL = 1e-4     # singular values below RTOL * (largest one) are treated as zero (args.bvls_rtol)
+_ZERO = 1e-12   # below _ZERO * (largest one) a singular value is exact redundancy, not reported
 HOLD = 1e5      # weight, relative to the cost rows, of the rows that keep an earlier stage
 _BTOL = 1e-12   # relative tolerance of "inside the bounds"
 
 Held = Tuple[np.ndarray, np.ndarray, np.ndarray]
+Dropped = List[Tuple[float, np.ndarray]]
 
 
 def _rank(sigma: np.ndarray, rtol: float) -> int:
@@ -52,7 +54,8 @@ def null_space(G: np.ndarray, rtol: float = RTOL) -> Tuple[np.ndarray, np.ndarra
     return Vt[rank:].T, sigma, rank
 
 
-def _hold(A: np.ndarray, value: np.ndarray, rtol: float, prior: Optional[Held] = None) -> Held:
+def _hold(A: np.ndarray, value: np.ndarray, rtol: float, prior: Optional[Held] = None,
+          dropped: Optional[Dropped] = None) -> Held:
     """
     Rewrites the condition ``A @ z = value`` with orthonormal rows.
 
@@ -60,17 +63,58 @@ def _hold(A: np.ndarray, value: np.ndarray, rtol: float, prior: Optional[Held] =
     condition already held, the new one is added in the directions the prior one leaves
     free, so that the prior one is kept whatever the relative size of the two.
 
+    Rows that are only nearly redundant (a singular value below ``rtol`` times the largest,
+    but not zero) are merged too. Each such case is appended to ``dropped``, if given, as
+    the ratio of the singular value to the largest one and the combination of the rows of
+    ``A`` that is given up.
+
     Returns:
         ``V``, ``r`` and ``N``: ``V @ z = r`` is the same condition, and the columns of ``N``
         span the directions it leaves free.
     """
     if prior is not None:
         V0, r0, N0 = prior
-        Vy, ry, Ny = _hold(A @ N0, value - A @ (V0.T @ r0), rtol)
+        Vy, ry, Ny = _hold(A @ N0, value - A @ (V0.T @ r0), rtol, dropped=dropped)
         return np.vstack([V0, Vy @ N0.T]), np.concatenate([r0, ry]), N0 @ Ny
     U, sigma, Vt = np.linalg.svd(A, full_matrices=True)
     k = _rank(sigma, rtol)
+    if dropped is not None and k > 0:
+        dropped.extend((float(sigma[i] / sigma[0]), U[:, i].copy())
+                       for i in range(k, len(sigma)) if sigma[i] > _ZERO * sigma[0])
     return Vt[:k], (U[:, :k].T @ value) / sigma[:k], Vt[k:].T
+
+
+def _dropped_targets(found: Sequence[Tuple[int, float, np.ndarray]], rows: Sequence[np.ndarray],
+                     sw: np.ndarray) -> List[Dict[str, Any]]:
+    """
+    Describes the nearly redundant directions given up by the solver in terms of the targets.
+
+    Args:
+        found: For each case the level (1 or 2), the ratio of the singular value to the
+            largest one of that level, and the combination of the rows of the level.
+        rows: For each level, the index of the target behind each of its first rows (rows
+            after those, the penalty, are not targets).
+        sw: Square root of the weight of every target.
+
+    Returns:
+        One dictionary per case with ``level``, ``relative_leverage``, ``targets`` (indices)
+        and ``coefficients``: the combination of the biases of those targets that is not
+        controlled separately, scaled so that the largest coefficient is 1 in size and the
+        first one is positive. Targets with a coefficient below 0.05 are left out.
+    """
+    out = []
+    for level, ratio, u in found:
+        idx = np.asarray(rows[level - 1], dtype=int)
+        coef = u[:len(idx)] * sw[idx]
+        top = np.max(np.abs(coef)) if len(coef) else 0.0
+        if top <= 0:
+            continue
+        coef = coef / top
+        keep = np.abs(coef) >= 0.05
+        coef = coef * np.sign(coef[keep][0])              # first target listed with a plus sign
+        out.append({'level': int(level), 'relative_leverage': float(ratio),
+                    'targets': [int(i) for i in idx[keep]], 'coefficients': [float(c) for c in coef[keep]]})
+    return out
 
 
 def _in_box(z: np.ndarray, lo: np.ndarray, hi: np.ndarray) -> bool:
@@ -185,7 +229,8 @@ def solve_bvls(
         bounds: (lowest, highest) allowed absolute change of each parameter.
         penalty: Weight of the penalty on the relative distance from the reference.
         exact: One flag per target, True for the targets to hold exactly. None: no such target.
-        rtol: Singular values below ``rtol`` times the largest are treated as zero.
+        rtol: Singular values below ``rtol`` times the largest are treated as zero: a
+            combination of targets with so little leverage is not controlled separately.
 
     Returns:
         The absolute changes and a dictionary with ``stage`` ('unique': the minimum is a
@@ -194,10 +239,14 @@ def solve_bvls(
         ``targets_singular_values``, ``targets_rank`` and ``nullspace_dim``. With exact
         targets also ``exact_residual`` (their weighted residual norm, 0 when they are met),
         ``exact_rank`` and ``exact_nullspace_dim`` (the directions left to level 2).
+        ``rtol`` is recorded, and ``dropped`` lists the nearly redundant combinations of
+        targets that were given up because of it (see ``_dropped_targets``); it is absent
+        when there is none.
 
     Raises:
-        ValueError: If the shapes do not match, a weight is negative, a bound is inverted, or
-            a parameter has both reference and current value equal to zero.
+        ValueError: If the shapes do not match, a weight is negative, a bound is inverted,
+            ``rtol`` is not between 0 and 1, or a parameter has both reference and current
+            value equal to zero.
         RuntimeError: If the bounded solver does not converge.
     """
     S = np.atleast_2d(np.asarray(S, dtype=float))
@@ -212,6 +261,8 @@ def solve_bvls(
     exact = np.zeros(len(w), dtype=bool) if exact is None else np.asarray(exact, dtype=bool).ravel()
     if len(exact) != len(w):
         raise ValueError(f"'exact' needs one flag per target: got {len(exact)} for {len(w)} targets.")
+    if not 0 < rtol < 1:
+        raise ValueError(f"rtol must be between 0 and 1 (got {rtol}).")
     lo_c = np.array([bd[0] for bd in bounds], dtype=float)
     hi_c = np.array([bd[1] for bd in bounds], dtype=float)
     if np.any(lo_c > hi_c):
@@ -241,6 +292,7 @@ def solve_bvls(
     z = z_lo.copy()
     stage = 'unique'
     exact_rank = 0
+    found: List[Tuple[int, float, np.ndarray]] = []    # nearly redundant directions given up
     if not fixed.all():
         lo_v, hi_v = z_lo[~fixed], z_hi[~fixed]
         nv = len(lo_v)
@@ -250,7 +302,9 @@ def solve_bvls(
                 continue
             Av, bv = Ak[:, ~fixed], bk - Ak[:, fixed] @ z_lo[fixed]
             zv, used_bounds = _solve_stage(Av, bv, lo_v, hi_v, held, rtol)
-            held = _hold(Av, Av @ zv, rtol, prior=held)       # what this level reached is kept
+            given_up: Dropped = []
+            held = _hold(Av, Av @ zv, rtol, prior=held, dropped=given_up)   # what this level reached is kept
+            found += [(i + 1, ratio, u) for ratio, u in given_up]
             bounded = bounded or used_bounds
             if i == 0:
                 exact_rank = held[0].shape[0]
@@ -269,7 +323,11 @@ def solve_bvls(
         'targets_singular_values': [float(s) for s in sigma],
         'targets_rank': rank,
         'nullspace_dim': n - rank,
+        'rtol': float(rtol),
     }
+    dropped = _dropped_targets(found, [np.flatnonzero(exact), np.flatnonzero(~exact)], sw)
+    if dropped:
+        info['dropped'] = dropped
     if exact.any():
         info['exact_residual'] = float(np.linalg.norm(G[exact] @ z + h[exact]))
         info['exact_rank'] = exact_rank

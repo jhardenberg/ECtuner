@@ -100,6 +100,8 @@ def run_1d_tuning(config: Config, logger: logging.Logger) -> TuningResult:
     tuner.bounds_around = config.get('args.bounds_around', 'current')
     tuner.drift_cap = config.get('args.drift_cap', None)
     tuner.seed = config.get('args.seed')
+    if config.get('args.bvls_rtol') is not None:
+        tuner.bvls_rtol = float(config.get('args.bvls_rtol'))
 
     tuner.setup_parameters(current_values, ref_params, frozen_config)
     tuner.prepare_data(sensitivity, difference, reference, weights_flux, weights_season, weights_region,
@@ -166,6 +168,8 @@ def run_2d_tuning(config: Config, logger: logging.Logger) -> TuningResult:
         logger.info(f"Frozen parameters (keeping manual tuning): {', '.join(frozen_config.keys())}")
     tuner.drift_cap = config.get('args.drift_cap', None)
     tuner.seed = config.get('args.seed')
+    if config.get('args.bvls_rtol') is not None:
+        tuner.bvls_rtol = float(config.get('args.bvls_rtol'))
         
     tuner.setup_parameters(current_values, ref_params, frozen_config)
     #tuner.prepare_data(bias_maps, ref_maps, ds_sens, mask_2d, weights_flux, weights_region, noise_maps)
