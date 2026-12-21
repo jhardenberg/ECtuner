@@ -13,7 +13,7 @@ from typing import Dict, List, Tuple, Any, Union, Optional, TYPE_CHECKING
 
 from .result import TuningResult
 from .utils import REGION_BOUNDS, normalize_metric, build_targets_1d
-from .nullspace import solve_bvls, solve_spatial
+from .nullspace import solve_bvls, solve_spatial, RTOL
 
 
 if TYPE_CHECKING:
@@ -64,6 +64,7 @@ class BaseTuner(ABC):
         self.bounds_around: str = 'current'  # Options: 'ref' or 'current'
         self.drift_cap: Optional[float] = None   
         self.seed: Optional[int] = None
+        self.bvls_rtol: float = RTOL   # 'bvls': relative leverage below which targets count as redundant
 
     def setup_parameters(self, param_dict: Dict[str, float], ref_dict: Dict[str, float], frozen_config: Union[List[str], Dict[str, Any]]) -> None:
         """
@@ -387,8 +388,26 @@ class Tuner1D(BaseTuner):
             self.logger.info(f"bvls: {len(exact_keys)} target(s) held exactly (level 1): "
                              + ', '.join(' | '.join(k) for k in exact_keys))
         changes, info = solve_bvls(self._t_sens[:, self._opt_idx], self._t_diff, self._t_w,
-                                   cur, ref, self.bounds, penalty=self.penalty, exact=self._t_exact)
+                                   cur, ref, self.bounds, penalty=self.penalty, exact=self._t_exact,
+                                   rtol=self.bvls_rtol)
         self._solver_info = info
+        info['bvls_rtol'] = info.pop('rtol')
+        dropped = info.pop('dropped', [])
+        if dropped:
+            # Nearly redundant targets: said in terms of the targets, for the log and the outputs
+            info['dropped_targets'] = [
+                {'level': d['level'], 'relative_leverage': d['relative_leverage'],
+                 'combination': ', '.join(f"{c:+.2f} x [{' | '.join(self._t_keys[t])}]"
+                                          for t, c in zip(d['targets'], d['coefficients']))}
+                for d in dropped]
+            for d in info['dropped_targets']:
+                self.logger.warning(
+                    f"bvls: nearly redundant targets. This combination of biases has a relative leverage of "
+                    f"{d['relative_leverage']:.1e}, below bvls_rtol = {self.bvls_rtol:g}, and is not controlled "
+                    f"separately{' from the targets held exactly' if d['level'] == 2 and exact_keys else ''}: "
+                    f"{d['combination']}. Give a weight of 0 to a target that follows from the "
+                    f"others (for instance net_toa when rsnt and rlnt are targets), or lower args.bvls_rtol "
+                    f"to control it.")
         if exact_keys:
             info['exact_targets'] = [' | '.join(k) for k in exact_keys]
             left = self._t_diff + self._t_sens[:, self._opt_idx] @ changes
@@ -453,7 +472,8 @@ class Tuner1D(BaseTuner):
         if self._solver_info is not None:
             result.metrics['solver'] = 'bvls'
             result.metrics['bvls_stage'] = self._solver_info['stage']
-            for key in ('targets_residual', 'targets_singular_values', 'targets_rank', 'nullspace_dim',
+            for key in ('bvls_rtol', 'dropped_targets',
+                        'targets_residual', 'targets_singular_values', 'targets_rank', 'nullspace_dim',
                         'exact_targets', 'exact_residual', 'exact_rank', 'exact_nullspace_dim'):
                 if key in self._solver_info:
                     result.metrics[key] = self._solver_info[key]
@@ -763,8 +783,31 @@ class Tuner2D(BaseTuner):
             [abs(self.weights_flux[v]) for v in variables],
             cur, ref, self.bounds, penalty=self.penalty, alpha=self.alpha,
             exact=[v in self.exact_vars for v in variables],
-            mean_area=[np.cos(np.deg2rad(self.lat_flat[v])) for v in variables])
+            mean_area=[np.cos(np.deg2rad(self.lat_flat[v])) for v in variables],
+            rtol=self.bvls_rtol)
         self._solver_info = info
+        info['bvls_rtol'] = info.pop('rtol')
+        dropped = info.pop('dropped', [])
+        if dropped:
+            # Nearly redundant global means: said in terms of the variables, for the log and the outputs
+            info['dropped_targets'] = [
+                {'level': d['level'], 'relative_leverage': d['relative_leverage'],
+                 'combination': ', '.join(f"{c:+.2f} x [{variables[t]} | ALL | Global]"
+                                          for t, c in zip(d['targets'], d['coefficients']))}
+                for d in dropped]
+            for d in info['dropped_targets']:
+                self.logger.warning(
+                    f"bvls: nearly redundant global means. This combination of mean biases has a relative "
+                    f"leverage of {d['relative_leverage']:.1e}, below bvls_rtol = {self.bvls_rtol:g}, and is not "
+                    f"{'held' if d['level'] == 1 else 'controlled'} separately: {d['combination']}. Give a "
+                    f"positive weight to a variable whose mean follows from the others (for instance net_toa "
+                    f"when rsnt and rlnt are held), or lower args.bvls_rtol.")
+        if info.get('dropped_cost_directions'):
+            self.logger.warning(
+                f"bvls: {len(info['dropped_cost_directions'])} parameter direction(s) have a leverage on the cost "
+                f"below bvls_rtol = {self.bvls_rtol:g} times the largest (relative leverage: "
+                f"{', '.join(f'{r:.1e}' for r in info['dropped_cost_directions'])}). They are not used to "
+                f"reduce the cost and stay as close as possible to the reference values.")
         if self.exact_vars:
             info['exact_targets'] = [f"{v} | ALL | Global" for v in self.exact_vars]
             left = {v: self._global_mean(v, changes) for v in self.exact_vars}
@@ -824,7 +867,8 @@ class Tuner2D(BaseTuner):
             result.metrics['solver'] = 'bvls'
             result.metrics['bvls_stage'] = self._solver_info['stage']
             result.metrics['score_final'] = float(self._objective_function(free_changes))
-            for key in ('targets_singular_values', 'targets_rank', 'nullspace_dim',
+            for key in ('bvls_rtol', 'dropped_targets', 'dropped_cost_directions',
+                        'targets_singular_values', 'targets_rank', 'nullspace_dim',
                         'exact_targets', 'exact_residual', 'exact_rank', 'exact_nullspace_dim',
                         'exact_singular_values', 'spatial_nullspace_singular_values'):
                 if key in self._solver_info:

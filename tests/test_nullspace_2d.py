@@ -261,3 +261,68 @@ def test_invalid_input_2d():
         solve_spatial(**dict(p, bias=[p['bias'][0][:-1], p['bias'][1]]))
     with pytest.raises(ValueError, match="Inconsistent sizes"):
         solve_spatial(**dict(p, area=p['area'][:1]))
+
+
+def with_net(p, mismatch=2e-5, seed=11):
+    """
+    Adds a third variable on the pixels of the first two (cut to a common number): their sum,
+    as net_toa is of rsnt and rlnt, up to a small relative mismatch in the slopes.
+    """
+    m = min(len(b) for b in p['bias'])
+    rng = np.random.default_rng(seed)
+    q = dict(p)
+    q['sens'] = [S[:m] for S in p['sens']]
+    q['bias'] = [b[:m] for b in p['bias']]
+    q['area'] = [p['area'][0][:m]] * 2
+    q['sens'] = q['sens'] + [(q['sens'][0] + q['sens'][1]) * (1 + mismatch * rng.uniform(-1, 1, len(p['ref'])))]
+    q['bias'] = q['bias'] + [q['bias'][0] + q['bias'][1]]
+    q['area'] = q['area'] + [q['area'][0]]
+    q['w'] = np.array([2.0, 1.0, 3.0])
+    return q
+
+
+def test_nearly_redundant_held_means_are_merged_and_reported():
+    """Three means held, the third the sum of the other two: they count as two, and it is reported."""
+    p = with_net(problem(seed=4))
+    c3, info = solve_spatial(**p, exact=[True, True, True])
+    c2, two = solve_spatial(**p, exact=[True, True, False])
+    assert info['rtol'] == 1e-4 and info['exact_rank'] == 2
+    assert np.allclose(c3 / p['ref'], c2 / p['ref'], atol=1e-4)
+    assert np.all(np.abs(means(p, c3)) < 1e-3)
+
+    d, = info['dropped']
+    assert d['level'] == 1 and d['targets'] == [0, 1, 2] and 1e-12 < d['relative_leverage'] < 1e-4
+    assert np.allclose(np.abs(d['coefficients']), 1.0, atol=0.02)
+    assert np.sign(d['coefficients']).tolist() == [1.0, 1.0, -1.0]            # first + second - third
+    assert 'dropped' not in two and 'dropped_cost_directions' not in two
+
+    low = solve_spatial(**p, exact=[True, True, True], rtol=1e-8)[1]
+    assert low['exact_rank'] == 3 and 'dropped' not in low
+
+
+def test_nearly_redundant_means_in_a_cost_of_means_only():
+    """alpha = 1: the cost is made of the means, and the combination given up is named as in 1D."""
+    p = with_net(problem(seed=4))
+    c, info = solve_spatial(**p, alpha=1.0)
+    d, = info['dropped']
+    assert d['level'] == 2 and d['targets'] == [0, 1, 2]
+    assert 'dropped_cost_directions' not in info
+    assert np.all(np.abs(means(p, c)) < 1e-3)
+
+
+def test_parameter_without_leverage_on_the_maps_is_reported():
+    """A parameter that barely changes the maps is not used for the cost: it goes to its reference."""
+    p = problem(seed=2)
+    p['sens'] = [S * np.array([1.0, 1.0, 1e-7, 1.0, 1.0]) for S in p['sens']]
+    c, info = solve_spatial(**p)
+    assert len(info['dropped_cost_directions']) == 1 and info['dropped_cost_directions'][0] < 1e-4
+    assert 'dropped' not in info
+    assert np.isclose(p['cur'][2] + c[2], p['ref'][2], rtol=1e-6)
+    low = solve_spatial(**p, rtol=1e-9)[1]
+    assert 'dropped_cost_directions' not in low
+
+
+def test_invalid_rtol_2d():
+    for rtol in (0.0, 1.0):
+        with pytest.raises(ValueError, match="rtol"):
+            solve_spatial(**problem(), rtol=rtol)

@@ -259,3 +259,52 @@ def test_bvls_2d_outputs_can_be_written(dummy_logger, mock_2d_grid, tmp_path):
                              weights, mock_2d_grid['weights_region'])
     text = (tmp_path / 'tuned.yml').read_text()
     assert "# solver: bvls" in text and "# targets held exactly: rsnt | ALL | Global" in text
+
+
+def _with_net_toa(data, mismatch=2e-5):
+    """Adds net_toa = rsnt + rlnt to the mock, on the pixels where both are defined, with a small mismatch in the slopes."""
+    import xarray as xr
+    ds = data['ds_sens']
+    net = ds.sel(variable='rsnt', drop=True) + ds.sel(variable='rlnt', drop=True)
+    factor = xr.DataArray(1 + mismatch * np.array([1.0, -1.0, 0.5, -0.5]), coords=[ds.parameter], dims=['parameter'])
+    net['slope'] = net['slope'] * factor
+    out = dict(data)
+    out['ds_sens'] = xr.concat([ds, net.expand_dims(variable=['net_toa'])], dim='variable')
+    valid = data['bias_maps']['rlnt'].notnull()
+    out['bias_maps'] = {'rsnt': data['bias_maps']['rsnt'].where(valid), 'rlnt': data['bias_maps']['rlnt']}
+    out['bias_maps']['net_toa'] = out['bias_maps']['rsnt'] + out['bias_maps']['rlnt']
+    out['ref_maps'] = dict(data['ref_maps'], net_toa=data['ref_maps']['rsnt'] * 0.0)
+    return out
+
+
+def test_nearly_redundant_held_means_are_logged_2d(caplog, mock_2d_grid):
+    """net_toa, rsnt and rlnt all held: a warning names them, and the result is that of rsnt and rlnt held."""
+    import logging
+    data = _with_net_toa(mock_2d_grid)
+    logger = logging.getLogger('test_bvls_rtol_2d')
+    logger.setLevel(logging.WARNING)
+    with caplog.at_level(logging.WARNING, logger='test_bvls_rtol_2d'):
+        three = _tuner_2d(data, logger, weights_flux={'rsnt': -2.0, 'rlnt': -1.0, 'net_toa': -1.0}, penalty=1.0)
+        result = three.optimize(method='bvls')
+    assert result.metrics['bvls_rtol'] == 1e-4 and result.metrics['exact_rank'] == 2
+    d, = result.metrics['dropped_targets']
+    for var in ('rsnt', 'rlnt', 'net_toa'):
+        assert f'{var} | ALL | Global' in d['combination']
+        assert abs(_global_row(result, var)['bias_final']) < 1e-3
+    warnings = [r.getMessage() for r in caplog.records if 'nearly redundant' in r.getMessage()]
+    assert len(warnings) == 1 and 'net_toa' in warnings[0]
+
+    two = _tuner_2d(data, logger, weights_flux={'rsnt': -2.0, 'rlnt': -1.0, 'net_toa': 1.0},
+                    penalty=1.0).optimize(method='bvls')
+    assert 'dropped_targets' not in two.metrics
+    for p in data['ref_params']:
+        assert np.isclose(result.optimal_changes[p], two.optimal_changes[p], rtol=0, atol=1e-4 * abs(data['ref_params'][p]))
+
+
+def test_bvls_rtol_can_be_set_2d(dummy_logger, mock_2d_grid):
+    tuner = _tuner_2d(_with_net_toa(mock_2d_grid), dummy_logger,
+                      weights_flux={'rsnt': -2.0, 'rlnt': -1.0, 'net_toa': -1.0}, penalty=1.0)
+    tuner.bvls_rtol = 1e-8
+    result = tuner.optimize(method='bvls')
+    assert result.metrics['bvls_rtol'] == 1e-8 and result.metrics['exact_rank'] == 3
+    assert 'dropped_targets' not in result.metrics
