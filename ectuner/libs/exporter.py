@@ -7,7 +7,7 @@ import os
 import numpy as np
 from tabulate import tabulate
 from ruamel.yaml import YAML
-from typing import Dict, List, Any
+from typing import Dict, List, Any, Optional
 
 # Import only for type hinting
 from typing import TYPE_CHECKING
@@ -113,7 +113,9 @@ def _print_bias_table(logger: Any, data: List[Dict[str, Any]]) -> None:
         logger.info("Negative weight: target held exactly.")
 
 
-def save_model_yaml(result: 'TuningResult', filepath: str, parameter_group_config: Dict[str, List[str]], weights_flux: Dict[str, float], weights_region: Dict[str, float]) -> None:
+def save_model_yaml(result: 'TuningResult', filepath: str, parameter_group_config: Dict[str, List[str]],
+                    weights_flux: Optional[Dict[str, float]] = None,
+                    weights_region: Optional[Dict[str, float]] = None) -> None:
     """
     Writes the YAML file in the format required by the OIFS Script Engine.
 
@@ -121,8 +123,9 @@ def save_model_yaml(result: 'TuningResult', filepath: str, parameter_group_confi
         result: The TuningResult object containing optimization data.
         filepath: Destination path for the output YAML file.
         parameter_group_config: Mapping of group names (e.g., 'NAMCUMF') to parameter lists.
-        weights_flux: Variables and their corresponding weights.
-        weights_region: Regions and their corresponding weights.
+        weights_flux, weights_region: Weights to report for a 2D run. Optional: the weights
+            stored in the result by ``run_2d_tuning`` are used first. A 1D run reports its
+            targets instead.
     """
     os.makedirs(os.path.dirname(os.path.abspath(filepath)), exist_ok=True)
     
@@ -175,22 +178,20 @@ def save_model_yaml(result: 'TuningResult', filepath: str, parameter_group_confi
                         f"{d['relative_leverage']:.1e} < bvls_rtol {result.metrics.get('bvls_rtol'):g}): "
                         f"{d['combination']}\n")
 
-        f.write("# weights (flux):\n")
-        for k, v in weights_flux.items():
-            f.write(f"#   {k}: {v}\n")
-            
         targets = getattr(result, 'targets', None)           # 1D: one weight per target
         if targets:
             f.write("# targets (variable | season | region: weight):\n")
             for (v, s, r), w in targets.items():
                 f.write(f"#   {v} | {s} | {r}: {w:g}{' (held exactly)' if w < 0 else ''}\n")
-        else:
+        else:                                                 # 2D: one weight per variable and region
+            w_flux = getattr(result, 'weights_flux', None) or weights_flux or {}
+            w_region = getattr(result, 'weights_region', None) or weights_region or {}
             f.write("# weights (flux):\n")
-            for k, v in weights_flux.items():
+            for k, v in w_flux.items():
                 f.write(f"#   {k}: {v}\n")
-            if weights_region:
+            if w_region:
                 f.write("# weights (region):\n")
-                for k, v in weights_region.items():
+                for k, v in w_region.items():
                     f.write(f"#   {k}: {v}\n")
                 
         for var_name, stats in result.var_metrics.items():

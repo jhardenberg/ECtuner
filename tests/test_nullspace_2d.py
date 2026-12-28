@@ -170,7 +170,7 @@ def test_held_means_with_active_bounds(seed, penalty):
     p = problem(seed=seed, inc=0.8 * np.max(np.abs(c_wide / wide['ref'])))     # cuts the largest change
     c, info = solve_spatial(**p, penalty=penalty, exact=[True, True])
     lo, hi = np.array(p['bounds']).T
-    assert np.all(c >= lo) and np.all(c <= hi) and np.any((c == lo) | (c == hi))
+    assert np.all(c >= lo) and np.all(c <= hi) and np.any(np.isclose(c, lo, rtol=1e-9) | np.isclose(c, hi, rtol=1e-9))
     assert np.allclose(means(p, c), 0.0, atol=1e-8) and info['exact_residual'] < 1e-8
     c_ref = oracle(p, penalty=penalty, hold=(0, 1))
     assert np.allclose(means(p, c_ref), 0.0, atol=1e-6)

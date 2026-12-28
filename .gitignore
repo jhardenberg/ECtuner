@@ -17,3 +17,4 @@ jobs/logs/
 integrations/ecearth4/ecearth4_loop_mari.py
 integrations/ecearth4/tuning_loop_peper.py
 notebooks/test_tuner_mari.ipynb
+notebooks/test_tuner_nullspace.ipynb

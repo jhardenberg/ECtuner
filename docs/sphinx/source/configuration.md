@@ -6,6 +6,12 @@ ECtuner is driven by master YAML configuration files. You can find ready-to-use 
 
 A standard configuration file (e.g., `ectuner_master_config.yaml`) is divided into some logical blocks. Any value can be overridden from the command line (see the [Usage Guide](usage.md)) or programmatically.
 
+* **Common** to both modes: `files` (common and 1D paths), `args`, `frozen_parameters`, `reference_parameters`, `parameter_group`.
+* **1D tuning** (`ectuner 1d`): the `targets` list.
+* **2D tuning** (`ectuner 2d`): the 2D paths in `files` and the `spatial_tuning` section, which also holds the 2D weights.
+
+A configuration used only for 1D tuning can leave out the 2D paths and the `spatial_tuning` section. 2D tuning stops at the start, with the list of what is missing, if a 2D path or the 2D weights are absent.
+
 ### Files & Paths (`files`)
 Defines where ECtuner should look for inputs and save outputs. It handles both 1D and 2D specific paths. 
 **1D mode**
@@ -48,8 +54,10 @@ Controls the runtime parameters:
 * `deltaT`: the temperature adjustment step (K) applied to compute flux corrections. It represents the difference between the target and the simulated surface temperature (ΔT). ECtuner uses this along with the `slope_file` to adjust the reference fluxes prior to tuning (ΔF=ΔT⋅λ).
 * `model_imbalance`: the intrinsic model energy imbalance to be subtracted from the net_toa target. Useful to equilibrate tuning targets for low-resolution configurations that inherently create or destroy energy.
 
-### Spatial Tuning Options (`spatial_tuning`)
+### Spatial Tuning Options (`spatial_tuning`, 2D only)
 Ignored in 1D mode, these parameters dictate how the 2D spatial engine behaves:
+* `weights`: weight of each variable's map in the 2D cost. `> 0`: in the cost; `0`: not in the cost, reported as a side effect; `< 0`: global mean held exactly (`method: bvls` only, see *Targets held exactly* below). At least one variable needs a weight different from 0.
+* `weights_region`: where the maps count in the cost. Region weights are **additive**: if you overlap regions (e.g., `Global` and `NH`), their weights stack. Missing, or all zero, means the whole globe. They cannot be negative.
 * `alpha`: the blending weight between spatial error ($\alpha = 0$) and global error ($\alpha = 1$).
 * `metric`: the cost error metric, typically `"l2"` (area weighted MSE) or `"l1"` (area-weighted MAE). With l2 the global term is the squared global-mean bias.
 * `target_grid`: regular grid on which model and reference maps are compared (default `r180x90`, 2°×2°).
@@ -62,8 +70,20 @@ Ignored in 1D mode, these parameters dictate how the 2D spatial engine behaves:
 
 
 ### Weights & Targets (`weights`, `weights_region`, `weights_season`)
-Defines the relative importance of each atmospheric variable to tune (e.g., `net_toa`, `rsnt`), geographical region, and season in the cost function. Variables with weight `0` are not in the cost function but are reported as side effects. `weights_season` is used only in 1D.
-> *Note on regions:* Region weights are **additive**. If you overlap regions (e.g., `Global` and `NH`), their weights will stack.
+### 1D Targets (`targets`)
+The 1D cost is a sum of separate terms, one per target. Each entry of `targets` names a variable, a region and a season (default `ALL`) and gives it its own weight (default `1`):
+
+```yaml
+targets:
+  - {variable: rsnt,    region: Global,   season: ALL, weight: 10}
+  - {variable: rlnt,    region: Global,   season: ALL, weight: 10}
+  - {variable: net_toa, region: Global,   season: ALL, weight: -50}   # held exactly
+  - {variable: rsnt,    region: Tropical, season: DJF, weight: 0.5}
+```
+
+Every variable, region and season of the 1D sensitivity file that is not a target is reported as a side effect. A target missing from the sensitivity file, or listed twice, is an error. Overlapping regions of the same variable and season count their shared area more than once, and the log says so.
+
+**Old form (deprecated).** Configurations written before the `targets` list used top-level `weights`, `weights_region` and `weights_season`, shared by 1D and 2D tuning. They are still accepted, with a warning: in 1D, without `targets`, the targets are the product `weights x weights_season x weights_region`; in 2D, the top-level `weights` and `weights_region` are used where `spatial_tuning` has none. Note that the same `weights_region` meant different things in the two modes: separate targets in 1D, an additive mask in 2D.
 
 **Targets held exactly (`method: bvls` only).** In 1D, a **negative** variable weight (in `weights`, or as the `weight` of an entry of `targets`) asks for that target to be met exactly instead of being traded against the others:
 

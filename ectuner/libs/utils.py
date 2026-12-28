@@ -555,3 +555,96 @@ def log_targets_1d(targets: Dict[Target, float], logger) -> None:
                     and min(REGION_BOUNDS[a][1], REGION_BOUNDS[b][1]) > max(REGION_BOUNDS[a][0], REGION_BOUNDS[b][0])]
         if overlaps:
             logger.info(f"   [{v}, {s}] overlapping regions count their shared area more than once: {overlaps}")
+
+# ==============================================================================
+# CONFIGURATION: 1D TARGETS AND 2D WEIGHTS
+# ==============================================================================
+REQUIRED_2D_FILES = ('sensitivity_nc', 'ref_2d_dir', 'base_2d_dir')
+
+
+def get_1d_targets(config: 'Config', sensitivity: Dict[str, Any], logger) -> Dict[Target, float]:
+    """
+    Returns the 1D targets of the configuration, {(variable, season, region): weight}.
+
+    The 1D targets are the ``targets`` list. Without it they are built, as before, from the
+    product of the top-level ``weights``, ``weights_season`` and ``weights_region``: this form
+    is kept for existing configurations, with a warning. ``spatial_tuning.weights`` belongs to
+    2D tuning and is never read here.
+
+    Args:
+        config: The ECtuner configuration.
+        sensitivity: 1D sensitivities, used to check that every target exists.
+        logger: Logger for the warnings.
+
+    Returns:
+        The targets with a weight different from 0 (negative: held exactly).
+
+    Raises:
+        ValueError: If the configuration defines no 1D target, or a target is malformed (see
+            ``build_targets_1d``).
+    """
+    targets_cfg = config.get('targets')
+    weights_flux = config.get('weights') or {}
+    weights_season = config.get('weights_season') or {}
+    weights_region = config.get('weights_region') or {}
+    if not targets_cfg and any(float(w) != 0 for w in weights_flux.values()):
+        logger.warning("1D: no 'targets' list, so the targets are built from weights x weights_season x "
+                       "weights_region. This form is deprecated for 1D tuning: use the 'targets' list.")
+    targets, notes = build_targets_1d(sensitivity, targets_cfg, weights_flux, weights_season, weights_region)
+    for n in notes:
+        logger.warning(n)
+    if not targets:
+        raise ValueError("No 1D target: add a 'targets' list to the configuration, for example "
+                         "targets: [{variable: rsnt, region: Global, season: ALL, weight: 1}]. "
+                         "(spatial_tuning.weights is used by 2D tuning only.)")
+    return targets
+
+
+def get_2d_weights(config: 'Config', logger) -> Tuple[Dict[str, float], Dict[str, float]]:
+    """
+    Returns the weights of the 2D cost: one per variable and one per region.
+
+    They are read from ``spatial_tuning.weights`` and ``spatial_tuning.weights_region``. Where a
+    key is missing there, the old top-level ``weights`` or ``weights_region`` is used, with a
+    warning, so that existing configurations keep working. Region weights that are missing or
+    all zero mean the whole globe (see ``get_region_mask``).
+
+    Args:
+        config: The ECtuner configuration.
+        logger: Logger for the warnings.
+
+    Returns:
+        The variable weights (negative: global mean held, 'bvls' only) and the region weights.
+
+    Raises:
+        ValueError: If no variable has a weight different from 0.
+    """
+    spatial = config.get('spatial_tuning') or {}
+    found: Dict[str, Dict[str, float]] = {}
+    old = []
+    for key in ('weights', 'weights_region'):
+        value = spatial.get(key)
+        if value is None and config.get(key) is not None:
+            value = config.get(key)
+            old.append(key)
+        found[key] = {k: float(v) for k, v in (value or {}).items()}
+    if old:
+        logger.warning(f"2D: {' and '.join(old)} read from the top level of the configuration. "
+                       f"This form is deprecated: move it into the spatial_tuning section.")
+    if not any(w != 0 for w in found['weights'].values()):
+        raise ValueError("No 2D target: give a weight to at least one variable in spatial_tuning.weights, "
+                         "for example spatial_tuning: {weights: {rsnt: 1.0, rlnt: 1.0}}.")
+    return found['weights'], found['weights_region']
+
+
+def check_2d_files(config: 'Config') -> None:
+    """
+    Checks that the paths needed by 2D tuning are in the configuration.
+
+    Raises:
+        ValueError: If any of them is missing, with the list of the missing keys.
+    """
+    missing = [k for k in REQUIRED_2D_FILES if not config.get(f'files.{k}')]
+    if missing:
+        raise ValueError(f"2D tuning needs these keys in the 'files' section: {', '.join(missing)}. "
+                         f"They are not needed by 1D tuning.")

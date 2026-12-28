@@ -20,13 +20,14 @@ from .libs import exporter
 # 1D modules
 from .libs.loader import DataLoader1D
 from .libs.utils import compute_difference, apply_imbalance_correction, apply_temperature_correction
-from .libs.utils import build_targets_1d, log_targets_1d
+from .libs.utils import get_1d_targets, log_targets_1d
 from .libs.tuner import Tuner1D
 
 # 2D Modules
 from .libs.loader import DataLoader2D
 from .libs.tuner import Tuner2D
 from .libs.utils import save_diagnostic_maps, get_region_mask, autodetect_experiment_years
+from .libs.utils import get_2d_weights, check_2d_files
 
 def run_1d_tuning(config: Config, logger: logging.Logger) -> TuningResult:
     """
@@ -46,16 +47,12 @@ def run_1d_tuning(config: Config, logger: logging.Logger) -> TuningResult:
     reference = loader.load_reference()
     original_reference = copy.deepcopy(reference)
 
-    weights_flux = config.get('weights', {})
-    weights_season = config.get('weights_season', {})
-    weights_region = config.get('weights_region', {})
-
-    # Targets: explicit list (config 'targets') or product of the three weight dictionaries
-    targets, notes = build_targets_1d(sensitivity, config.get('targets'),
-                                      weights_flux, weights_season, weights_region)
-    for n in notes:
-        logger.warning(n)
+    # Targets: the 'targets' list, or (old form, with a warning) the product of the top-level weights
+    targets = get_1d_targets(config, sensitivity, logger)
     log_targets_1d(targets, logger)
+    weights_flux = config.get('weights') or {}
+    weights_season = config.get('weights_season') or {}
+    weights_region = config.get('weights_region') or {}
 
     model_imbalance = config.get('args.model_imbalance')
     if model_imbalance is not None:
@@ -124,16 +121,18 @@ def run_2d_tuning(config: Config, logger: logging.Logger) -> TuningResult:
     """
     logger.info("==== Starting ECtuner 2D Spatial Workflow ====")
     
+    check_2d_files(config)
     loader = DataLoader2D(config, logger)
-    weights_flux = config.get('weights', {})
-    weights_region = config.get('weights_region', {})
+    # Weights: spatial_tuning.weights / weights_region, or (old form, with a warning) the top-level ones
+    weights_flux, weights_region = get_2d_weights(config, logger)
     target_vars = list(weights_flux.keys())
     if config.get('targets'):
-        raise NotImplementedError("The 'targets' list is only supported in 1D tuning: "
-                                  "use weights and weights_region in 2D.")
+        logger.info("The 'targets' list is used by 1D tuning only: ignored in 2D.")
 
-    if len(weights_region) > 1:
-        logger.info("Note: Region weights are additive. Overlapping regions (e.g., Global and NH) will stack their weights.")
+    active_regions = [r for r, w in weights_region.items() if w > 0]
+    if len(active_regions) > 1:
+        logger.info(f"Note: Region weights are additive. Overlapping regions stack their weights "
+                    f"(active regions: {', '.join(active_regions)}).")
     
     # 1. Load Data
     logger.info("Loading 2D Data (Sensitivity, Reference, Base)...")
@@ -177,6 +176,8 @@ def run_2d_tuning(config: Config, logger: logging.Logger) -> TuningResult:
     
     # 4. Optimize
     result = tuner.optimize(method=method)
+    result.weights_flux = dict(weights_flux)        
+    result.weights_region = dict(weights_region)
     
     # 5. Diagnostic NetCDF Export
     out_dir = config.get('files.output_dir', './')
@@ -286,7 +287,7 @@ def main():
         sys.exit(1)
     
     exporter.print_summary(result,logger)
-    exporter.save_model_yaml(result, out, config.get('parameter_group', {}), config.get('weights', {}), config.get('weights_region', {}))
+    exporter.save_model_yaml(result, out, config.get('parameter_group', {}))
         
     out_dir_, out_base = os.path.split(out)        
     diag_base = out_base.replace('tuning_', 'diagnostics_', 1) if out_base.startswith('tuning_') else f"diagnostics_{out_base}"

@@ -116,10 +116,17 @@ def create_tutorial():
             'method': 'dual_annealing',
             'bounds_around': 'current'
         },
+        # 1D tuning: one entry per target
+        'targets': [
+            {'variable': 'net_toa', 'region': 'Global', 'season': 'ALL', 'weight': 1.0}
+        ],
+        # 2D tuning: options and map weights
         'spatial_tuning': {
             'target_grid': 'r10x10',
             'alpha': 0.5,
-            'metric': 'l2'
+            'metric': 'l2',
+            'weights': {'net_toa': 1.0},
+            'weights_region': {'Global': 1.0}
         },
         'reference_parameters': {
             'ENTRORG': 0.00175,
@@ -128,14 +135,7 @@ def create_tutorial():
        'parameter_group': {                 
             'namcumf': ['ENTRORG'],
             'namcldp': ['RVICE']
-        },
-        'weights': {
-            'net_toa': 1.0,
-            'rsnt': 0.0,
-            'rlnt': 0.0
-        },
-        'weights_region': {'Global': 1.0},
-        'weights_season': {'ALL': 1.0}
+        }
     }
     
     with open(os.path.join(base_dir, "config_tutorial.yaml"), "w") as f:
