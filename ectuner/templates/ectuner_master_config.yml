@@ -1,27 +1,32 @@
 # ==========================================
 # ECtuner Master Configuration Template
 # ==========================================
+# Common sections: files (common and 1D paths), args, frozen_parameters,
+# reference_parameters, parameter_group.
+# 1D tuning (ectuner 1d): the 'targets' list.
+# 2D tuning (ectuner 2d): the 2D paths in 'files' and the 'spatial_tuning' section.
+# A configuration used only for 1D can leave out everything marked 2D.
 
 files:
-  # --- 1D Specific Paths ---
-  reference: "/../../data/ecmean/reference/gm_reference_EC26-PDAY.yml" 
-  sensitivity: "/../../data/sensitivities/sensitivity_TL63_415_1991-2000.yaml" 
-  slope_file: "/../../data/utils/slopes.yaml" 
-  ecmean: "/../../path/to/exp/global/mean" 
-  ecmean_config: "/path/to/config_ecmean.yml"
-  base: "GM_EC26-PDAY_{exp}_EC-Earth4_r1i1p1f1_{year1}_{year2}.yml" 
-
-  # --- 2D Specific Paths ---
-  ref_2d_dir: "/../../data/ecmean/reference/climatology/EC26-PDAY/r180x90/"
-  ref_2d_period: # optional, e.g. "2000-2024" (CERES period in the file name)
-  sensitivity_nc: "/../../data/sensitivities/2D/sensitivity_TL63_415_1991-2000_2D.nc"
-  base_2d_dir: "/path/to/ecmean/maps/"
-  
   # --- Common Paths ---
   params: "tuning_{exp}.yml"  # Note: 'params' must be just the filename pattern, not a full path.
-  exps: "/path/to/perturb_exps/exps_lres/" 
-  raw_dir: "/path/to/raw_data/" 
+  exps: "/path/to/perturb_exps/exps_lres/"
+  raw_dir: "/path/to/raw_data/"     # raw model output (2D maps, automatic detection of the years)
   output_dir: "/path/to/output_dir/"
+
+  # --- 1D Paths ---
+  reference: "/../../data/ecmean/reference/gm_reference_EC26-PDAY.yml"
+  sensitivity: "/../../data/sensitivities/sensitivity_TL63_415_1991-2000.yaml"
+  slope_file: "/../../data/utils/slopes.yaml"
+  ecmean: "/../../path/to/exp/global/mean"
+  ecmean_config: "/path/to/config_ecmean.yml"
+  base: "GM_EC26-PDAY_{exp}_EC-Earth4_r1i1p1f1_{year1}_{year2}.yml"
+
+  # --- 2D Paths (2D tuning only) ---
+  ref_2d_dir: "/../../data/ecmean/reference/climatology/EC26-PDAY/r180x90/"
+  ref_2d_period:              # optional, e.g. "2000-2024" (CERES period in the file name)
+  sensitivity_nc: "/../../data/sensitivities/2D/sensitivity_TL63_415_1991-2000_2D.nc"
+  base_2d_dir: "/path/to/ecmean/maps/"
 
 # ==========================================
 # Tuning Arguments
@@ -29,33 +34,60 @@ files:
 args:
   year1: 2000
   year2: 2017
-  penalty: 0 
+  penalty: 0
   inc: 0.2
-  custom_inc:           
-    RPRCON: 0.15        
-    ENTRORG: 0.15       
-  method: 'dual_annealing'  # dual_annealing, differential_evolution, L-BFGS-B, shgo, or bvls (1D only: exact, no seed)
+  custom_inc:
+    RPRCON: 0.15
+    ENTRORG: 0.15
+  method: 'dual_annealing'  # dual_annealing, differential_evolution, L-BFGS-B, shgo, or bvls (exact, no seed; in 2D with metric l2 only)
   bounds_around: 'current'  # 'current' (iterative tuning) or 'ref' (default values)
-  drift_cap: 0.2.           # optional, e.g. 0.5: max relative distance from reference_parameters
+  drift_cap: 0.2            # optional, e.g. 0.5: max relative distance from reference_parameters
   seed:                     # optional, for reproducible dual_annealing
   bvls_rtol: 1.0e-4         # optional, 'bvls' only: combinations of targets with a relative leverage below this
                             # count as redundant (e.g. net_toa next to rsnt and rlnt) and are reported in the log
-  
+
   # 1D Specific Args
-  model_imbalance: 
-  deltaT: 
+  model_imbalance:
+  deltaT:
 
 # ==========================================
-# Spatial Tuning Options (Ignored by 1D)
+# 1D Tuning: targets
+# ==========================================
+# One entry per target (variable, region, season), each with its own weight.
+# weight > 0: target; < 0: held exactly (method 'bvls' only). 'season' defaults to ALL, 'weight' to 1.
+# net_toa = rsnt + rlnt: weight two of the three, not all of them.
+targets:
+  - {variable: rsnt, region: Global, season: ALL, weight: 1.0}
+  - {variable: rlnt, region: Global, season: ALL, weight: 1.0}
+  # - {variable: net_toa, region: Global, season: ALL, weight: -50}   # held exactly
+  # - {variable: rsnt,    region: Tropical, season: DJF, weight: 0.5}
+
+# ==========================================
+# 2D Tuning: spatial_tuning (2D tuning only)
 # ==========================================
 spatial_tuning:
   target_grid: "r180x90"
   alpha: 0                           # 0 = spatial (MAE/RMSE), 1 = global-mean bias
-  metric: "l1"                       # 'l1' (MAE) or 'l2' (RMSE)
+  metric: "l1"                       # 'l1' (MAE) or 'l2' (RMSE; needed by method bvls)
+  weights:                           # weight of each map in the cost. > 0: in the cost; 0: diagnostic only;
+    rsnt: 1.0                        # < 0: global mean held exactly and map weighted with the size (bvls only)
+    rlnt: 1.0
+    net_toa: 0.0
+    swcf: 0.0
+    lwcf: 0.0
+  weights_region:                    # where the maps count. Additive: overlapping regions stack their weights.
+    Global: 1.0                      # Missing or all zero: the whole globe.
+    Tropical: 0.0
+    North Midlat: 0.0
+    South Midlat: 0.0
+    Equatorial: 0.0
+    North Pole: 0.0
+    South Pole: 0.0
+    NH: 0.0
+    SH: 0.0
   # methods_map:                     # optional regridding method per variable
   #   rsnt: ycon
   #   rlnt: ycon
-
 
 # ==========================================
 # Parameters Setup
@@ -84,7 +116,7 @@ reference_parameters: # Default OIFS parameter values (used for penalty)
   RMINICE: 60          # minimum ice crystal radius for sedimentation (microns)
 
 parameter_group: # Parameter grouping for SE output
-  namcumf: 
+  namcumf:
     - RPRCON
     - ENTRORG
     - DETRPEN
@@ -104,39 +136,6 @@ parameter_group: # Parameter grouping for SE output
   naerad:
     - RMINICE
 
-# ==========================================
-# Weights & Targets
-# ==========================================
-# 1D only: explicit list of targets, each with its own weight. If present, it replaces
-# the product weights x weights_season x weights_region.
-# targets:
-#   - {variable: rsnt, region: Tropical, season: ALL, weight: 0.5}
-#   - {variable: rlnt, region: Global,   season: DJF, weight: 1.0}
-# A negative weight (here or in 'weights') holds the target exactly: it is solved first, and the
-# other targets and the penalty use only the parameter changes that leave it unchanged.
-
-# net_toa = rsnt + rlnt: weight two of the three, not all of them (with 'bvls' the third is ignored, with a warning).
-weights:             # > 0: target; 0: diagnostic only; < 0: target held exactly (1D, method 'bvls' only)
-  net_toa: 1.0
-  rsnt: 0.0 
-  rlnt: 0.0
-  swcf: 0.0
-  lwcf: 0.0
-  net_sfc: 0.0
-  toamsfc: 0.0
-
-weights_region:
-  Global: 1.0
-  Tropical: 0.0      
-  North Midlat: 0.0
-  South Midlat: 0.0
-  Equatorial: 0.0
-  North Pole: 0.0
-  South Pole: 0.0
-  NH: 0.0
-  SH: 0.0
-
-weights_season:  # Used only by 1D
-  ALL: 1.0
-  DJF: 0.0
-  JJA: 0.0
+# Old form, still accepted with a warning (deprecated): top-level 'weights', 'weights_region'
+# and 'weights_season'. In 1D they build the targets as a product when 'targets' is absent; in 2D
+# they are used when spatial_tuning has no 'weights' / 'weights_region'.
